@@ -1,5 +1,7 @@
+import asyncio
 import hashlib
 import json
+import os
 import sqlite3
 from datetime import datetime, timezone
 from uuid import uuid4
@@ -18,6 +20,7 @@ from services.multi_event_artifact_jobs import MultiEventArtifactJobRepository, 
 from services.track1_bulk_jobs import InputRejected, ObjectVersionMismatch
 from services.track1_scoring_exp3 import e3_ip_window_tokens
 import services.multi_event_artifact_jobs as artifact_jobs
+from services.graph_service import GraphService
 
 
 def _hash(value: int | str) -> str:
@@ -565,6 +568,125 @@ def test_exp3_artifact_opt_in_builds_reserved_at_windows_and_rebooking_candidate
         assert summary["scoreBreakdown"]["L"] == pytest.approx(0.3)
         assert summary["scoreBreakdown"]["R"] == pytest.approx(1 / 3)
         assert "E2_RESOURCE_RETENTION_UNVERIFIED" in summary["unavailableSignals"]
+        assert "REBOOK_CHAIN" in {reason["code"] for reason in summary["reasons"]}
+
+
+@pytest.mark.skipif(
+    not (os.getenv("TD_GDS_TEST_URI") and os.getenv("TD_GDS_TEST_PASSWORD")),
+    reason="isolated GDS test environment is not configured",
+)
+def test_exp3_artifact_pipeline_generates_e1_candidate_with_real_gds(tmp_path):
+    scopes = _scopes()
+    reserved_times = ["2025-12-31T23:59:45Z", "2025-12-30T23:59:45Z"]
+    main_rows = [
+        _ticket(scope, "a", index + 1, index + 1,
+                ipHash=_hash(555), ipNetworkType="RESIDENTIAL",
+                purchasedAt="2025-12-01T12:00:00Z", reservedAt=reserved_times[index])
+        for index, scope in enumerate(scopes)
+    ]
+    main_raw, base_manifest = _artifact(scopes, main_rows)
+    sidecar, sidecar_manifest = _exp3_quantity_sidecar(base_manifest)
+    sidecar_rows = [json.loads(line) for line in sidecar.splitlines()]
+    cancellation_times = ["2025-12-31T23:59:00Z", "2025-12-30T23:59:00Z"]
+    for index, scope in enumerate(sidecar_manifest.ledger_scopes):
+        scope_manifest = next(item for item in sidecar_rows
+                              if item["recordType"] == "EXP3_QUANTITY_SCOPE_MANIFEST"
+                              and item["eventId"] == scope.event_id)
+        scope_manifest["rebookingEvidenceStatus"] = "COMPLETE"
+        scope_manifest["expectedCancellationEventCount"] = 1
+        reservation = next(item for item in sidecar_rows
+                           if item["recordType"] == "EXP3_REBOOKING_EVENT"
+                           and item["eventId"] == scope.event_id)
+        reservation["eventAt"] = reserved_times[index]
+        sidecar_rows.append({
+            **{key: reservation[key] for key in (
+                "contractVersion", "analysisId", "tenantId", "supplierNamespace", "eventId",
+                "performanceId", "ledgerVersionId", "hmacPurpose", "hmacKeyVersion",
+                "sourceVersion", "sourceAsOf", "analysisStartAt", "analysisEndAt",
+            )},
+            "recordType": "EXP3_REBOOKING_EVENT", "accountHmac": _hash("b"),
+            "ticketHmac": _hash(index + 40), "eventType": "CANCELLED",
+            "eventAt": cancellation_times[index], "seatZone": "BALCONY", "seatRow": "R1", "seatNumber": "12",
+        })
+    sidecar = b"".join(json.dumps(item, separators=(",", ":")).encode() + b"\n" for item in sidecar_rows)
+    payload = sidecar_manifest.model_dump(by_alias=True, mode="json")
+    payload["scoreVersion"] = "score-v3-exp3-continuity"
+    payload["projectionVersion"] = "projection-v3-exp3-continuity-ipwindow-2offset"
+    payload["exp3QuantityEvidenceArtifact"]["sha256"] = hashlib.sha256(sidecar).hexdigest()
+    payload["exp3QuantityEvidenceArtifact"]["recordCount"] = len(sidecar_rows)
+    manifest = MultiEventArtifactManifest.model_validate(payload)
+
+    repository = MultiEventArtifactJobRepository(tmp_path / "exp3-real-gds.sqlite")
+
+    class SyntheticArtifactStore:
+        def iter_bytes(self, object_key, version):
+            objects = {
+                ("opaque-artifact-object", "version-1"): main_raw,
+                ("opaque-exp3-sidecar", "exp3-version-1"): sidecar,
+            }
+            if (object_key, version) not in objects:
+                raise AssertionError("unexpected artifact reference")
+            return iter([objects[(object_key, version)]])
+
+    async def run():
+        graph_service = GraphService(
+            os.environ["TD_GDS_TEST_URI"], "neo4j", os.environ["TD_GDS_TEST_PASSWORD"],
+        )
+        graph_failure = None
+        analyze = graph_service.analyze_multi_event_artifact
+
+        async def capture_graph_failure(*args):
+            nonlocal graph_failure
+            try:
+                return await analyze(*args)
+            except Exception as exc:
+                graph_failure = (
+                    type(exc).__name__, getattr(exc, "code", None),
+                    getattr(exc, "message", "")[:500],
+                )
+                raise
+
+        graph_service.analyze_multi_event_artifact = capture_graph_failure
+        worker = MultiEventArtifactJobService(repository, SyntheticArtifactStore(), graph_service)
+        try:
+            accepted = worker.submit(manifest, "synthetic-exp3-real-gds")
+            task = worker.tasks[accepted.job_id]
+            await task
+            return accepted, graph_failure
+        finally:
+            await graph_service.close()
+
+    accepted, graph_failure = asyncio.run(run())
+    with sqlite3.connect(repository.path) as db:
+        db.row_factory = sqlite3.Row
+        job = db.execute(
+            "SELECT status,candidate_count,algorithm_version,failure_code FROM mei_artifact_jobs WHERE job_id=?",
+            (accepted.job_id,),
+        ).fetchone()
+        assert job["status"] == "COMPLETED", (
+            f"failure_code={job['failure_code']}; graph_failure={graph_failure}"
+        )
+        assert job["candidate_count"] >= 1
+        assert "gds-2.6.6" in job["algorithm_version"]
+
+        candidates = db.execute(
+            "SELECT candidate_id,summary_json FROM mei_artifact_candidates WHERE job_id=?",
+            (accepted.job_id,),
+        ).fetchall()
+        e1_candidate = None
+        for candidate in candidates:
+            members = {
+                row["account_id"] for row in db.execute(
+                    "SELECT account_id FROM mei_artifact_candidate_members WHERE job_id=? AND candidate_id=?",
+                    (accepted.job_id, candidate["candidate_id"]),
+                )
+            }
+            if members == {_hash("a"), _hash("b")}:
+                e1_candidate = candidate
+                break
+        assert e1_candidate is not None
+        summary = json.loads(e1_candidate["summary_json"])
+        assert summary["scoreBreakdown"]["L"] == pytest.approx(0.3)
         assert "REBOOK_CHAIN" in {reason["code"] for reason in summary["reasons"]}
 
 

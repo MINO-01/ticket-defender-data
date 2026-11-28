@@ -439,15 +439,9 @@ class GraphService:
                             WHERE source.jobId=$job_id AND source.scopeId=$scope_id
                               AND target.jobId=$job_id AND target.scopeId=$scope_id
                               AND type(r) IN ['TDMEI_SIGNAL','TDMEI_E1']
-                            WITH source,target,r,
-                              CASE WHEN source:TDMEIAccount THEN {accountId:source.accountId}
-                                   ELSE {signal:source.signal,token:source.token} END AS sourceProperties,
-                              CASE WHEN target:TDMEIAccount THEN {accountId:target.accountId}
-                                   ELSE {signal:target.signal,token:target.token} END AS targetProperties
                             WITH gds.graph.project(
                               $graph_name,source,target,
                               {sourceNodeLabels:labels(source),targetNodeLabels:labels(target),
-                               sourceNodeProperties:sourceProperties,targetNodeProperties:targetProperties,
                                relationshipType:'SIGNAL',relationshipProperties:{weight:r.weight}},
                               {undirectedRelationshipTypes:['SIGNAL']}
                             ) AS graph
@@ -461,8 +455,6 @@ class GraphService:
                             WITH gds.graph.project(
                               $graph_name,a,t,
                               {sourceNodeLabels:labels(a),targetNodeLabels:labels(t),
-                               sourceNodeProperties:{accountId:a.accountId},
-                               targetNodeProperties:{signal:t.signal,token:t.token},
                                relationshipType:'SIGNAL',
                                relationshipProperties:{weight:r.weight}},
                               {undirectedRelationshipTypes:['SIGNAL']}

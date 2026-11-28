@@ -17,6 +17,9 @@ param(
     # 지정하면 같은 격리 실행에서 S1~S8 B3 평가를 함께 수행합니다.
     [string]$SyntheticOutputDir,
 
+    # Rerun only the exp3 artifact path after its focused integration failure.
+    [switch]$Exp3Only,
+
     # 지정하면 실제 격리 GDS와 NetworkX를 같은 seeded LFR 그래프에서 비교합니다.
     [string]$LfrOutputPath,
     [ValidateSet(1000, 5000)]
@@ -86,8 +89,13 @@ try {
     }
     if (-not $ready) { throw 'Isolated Neo4j did not become ready' }
 
-    & $python -B -m unittest discover -s tests -p test_track1_gds_integration.py -v
-    if ($LASTEXITCODE -ne 0) { throw 'GDS integration tests failed' }
+    if (-not $Exp3Only) {
+        & $python -B -m unittest discover -s tests -p test_track1_gds_integration.py -v
+        if ($LASTEXITCODE -ne 0) { throw 'GDS integration tests failed' }
+    }
+
+    & $python -B -m pytest -q tests/test_multi_event_artifact_jobs.py::test_exp3_artifact_pipeline_generates_e1_candidate_with_real_gds
+    if ($LASTEXITCODE -ne 0) { throw 'Exp3 artifact GDS integration test failed' }
 
     foreach ($ledgerDir in $ComparisonLedgerDir) {
         & $python -B -m evaluation.capstone_demo compare --ledger-dir $ledgerDir --output-dir $ComparisonOutputDir --gds-uri $env:TD_GDS_TEST_URI

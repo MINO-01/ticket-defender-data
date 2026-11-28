@@ -113,8 +113,17 @@ opaque 객체 이름이다.
   sidecar object ref가 필수다. exp2 버전과 작은 JSON 호환 API는 exp2 전용이다.
 - E3는 각 main artifact 행의 `reservedAt`으로 두 개의 600초 창을 계산한다. `reservedAt`이
   없으면 E3 토큰을 만들지 않는다. `purchasedAt`이나 `paidAt`으로 대체하지 않는다.
-- 현재 ticket 행에는 E2 자원 HMAC별 보유기간 증명이 없다. 해당 증명을 전달받기 전에는
-  E2 직접 후보 연결과 그에 따른 R3 가산을 만들지 않고 결과에 미가용 신호로 남긴다.
+- exp3 E2는 `deviceIdHash`/`deviceObservedAt` 및
+  `refundAccountHash`/`refundAccountObservedAt`를 사용한다. 기기 관측은 `analysisAsOf` 이전
+  90일 안에 있어야 한다. 환불 계좌 관측은 Backend tenant-admin 승인 기록에서 받은
+  `refundAccountRetentionApprovalId`, 정책 버전, 보유 일수, 유효 시작/종료 시각, 승인 시각이
+  모두 있어야 한다. Data는 승인 시각이 `analysisAsOf` 이내이고 정책이 관측 시각과 분석
+  기준 시각에 모두 유효한지, 관측값이 승인된 보유기간 안에 있는지 검사한다. 형식은 맞지만
+  만료된 관측은 E2에서 제외하고, 승인 범위나 날짜가 모순되면 artifact를 거절한다.
+  연락처와 주소는 승인된 보유기간 근거가 없어 E2에서 제외한다. 유효한 공유 자원이 없는
+  후보쌍은 Q가 높아도 E2 연결을 만들지 않는다. E2는 동일 분석, tenant, 예매처와 공유 회차
+  범위의 직접 후보쌍에만 적용하며 후보 집합을 합치거나 전이 연결하지 않는다. exp2 입력과
+  점수는 그대로 유지한다. 필드와 검증 규칙의 상세는 `exp3-quantity-evidence-v1.md`를 따른다.
 - 각 활성 NDJSON 행은 기존 `MultiEventTicketInput` 별칭과 위 선택 메타데이터를 지원하고 artifact
   전용으로 `sourceRowOrdinal`을 필수화한다. ordinal은 각 고정 원장 scope에서 유일해야 한다. 행의
   supplier, purpose, key version, event/performance/version은 manifest와 일치해야 한다.

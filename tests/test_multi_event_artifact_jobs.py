@@ -16,6 +16,7 @@ from schemas.multi_event import (
 )
 from services.multi_event_artifact_jobs import MultiEventArtifactJobRepository, MultiEventArtifactJobService
 from services.track1_bulk_jobs import InputRejected, ObjectVersionMismatch
+from services.track1_scoring_exp3 import e3_ip_window_tokens
 import services.multi_event_artifact_jobs as artifact_jobs
 
 
@@ -466,6 +467,188 @@ def test_high_quantity_reason_uses_only_complete_verified_active_quantities(tmp_
         )
         performances = other._candidate_high_quantity_performances(db, other_accepted.job_id, candidate_id)
     assert performances == {}
+
+
+def test_exp3_artifact_opt_in_builds_reserved_at_windows_and_rebooking_candidates(tmp_path):
+    scopes = _scopes()
+    reserved_times = ["2025-12-31T23:59:45Z", "2025-12-30T23:59:45Z"]
+    rows = [
+        _ticket(scope, "a", index + 1, index + 1,
+                ipHash=_hash(555), ipNetworkType="RESIDENTIAL",
+                purchasedAt="2025-12-01T12:00:00Z", reservedAt=reserved_times[index])
+        for index, scope in enumerate(scopes)
+    ]
+    main_raw, base_manifest = _artifact(scopes, rows)
+    sidecar, sidecar_manifest = _exp3_quantity_sidecar(base_manifest)
+    sidecar_rows = [json.loads(line) for line in sidecar.splitlines()]
+    cancellation_at = ["2025-12-31T23:59:00Z", "2025-12-30T23:59:00Z"]
+    for index, scope in enumerate(sidecar_manifest.ledger_scopes):
+        scope_manifest = next(item for item in sidecar_rows
+                              if item["recordType"] == "EXP3_QUANTITY_SCOPE_MANIFEST"
+                              and item["eventId"] == scope.event_id)
+        scope_manifest["rebookingEvidenceStatus"] = "COMPLETE"
+        scope_manifest["expectedCancellationEventCount"] = 1
+        reservation = next(item for item in sidecar_rows
+                           if item["recordType"] == "EXP3_REBOOKING_EVENT"
+                           and item["eventId"] == scope.event_id)
+        reservation["eventAt"] = reserved_times[index]
+        sidecar_rows.append({
+            **{key: reservation[key] for key in (
+                "contractVersion", "analysisId", "tenantId", "supplierNamespace", "eventId",
+                "performanceId", "ledgerVersionId", "hmacPurpose", "hmacKeyVersion",
+                "sourceVersion", "sourceAsOf", "analysisStartAt", "analysisEndAt",
+            )},
+            "recordType": "EXP3_REBOOKING_EVENT", "accountHmac": _hash("b"),
+            "ticketHmac": _hash(index + 40), "eventType": "CANCELLED",
+            "eventAt": cancellation_at[index], "seatZone": "BALCONY", "seatRow": "R1", "seatNumber": "12",
+        })
+    sidecar = b"".join(json.dumps(item, separators=(",", ":")).encode() + b"\n" for item in sidecar_rows)
+    payload = sidecar_manifest.model_dump(by_alias=True, mode="json")
+    payload["scoreVersion"] = "score-v3-exp3-continuity"
+    payload["projectionVersion"] = "projection-v3-exp3-continuity-ipwindow-2offset"
+    payload["exp3QuantityEvidenceArtifact"]["sha256"] = hashlib.sha256(sidecar).hexdigest()
+    payload["exp3QuantityEvidenceArtifact"]["recordCount"] = len(sidecar_rows)
+    manifest = MultiEventArtifactManifest.model_validate(payload)
+
+    repository = MultiEventArtifactJobRepository(tmp_path / "exp3-integration.sqlite")
+    accepted = repository.create("exp3-integration", manifest)
+    assert repository.start(accepted.job_id)
+    repository.ingest(accepted.job_id, [main_raw], manifest)
+    repository.ingest_exp3_quantity_evidence(
+        accepted.job_id, [sidecar], manifest, manifest.exp3_quantity_evidence_artifact,
+    )
+    repository.prepare_exp3_features(accepted.job_id, manifest)
+    repository.prepare_projected_tokens(accepted.job_id)
+
+    with sqlite3.connect(repository.path) as db:
+        db.row_factory = sqlite3.Row
+        relations = db.execute(
+            "SELECT scope_id,cancelled_by_account,reserved_by_account,repeated FROM mei_artifact_exp3_e1_relations WHERE job_id=? ORDER BY scope_id",
+            (accepted.job_id,),
+        ).fetchall()
+        assert len(relations) == 2
+        assert all(row["cancelled_by_account"] == _hash("b") for row in relations)
+        assert all(row["reserved_by_account"] == _hash("a") for row in relations)
+        assert all(row["repeated"] == 0 for row in relations)
+        assert repository.graph_scope_count(accepted.job_id, 0) == (2, 1)
+        assert repository.e1_edge_page(accepted.job_id, 0, 0, 10) == [{
+            "left_account": _hash("a"), "right_account": _hash("b"), "weight": 0.3,
+        }]
+
+        for index, scope in enumerate(manifest.ledger_scopes):
+            expected = {token for _, token in e3_ip_window_tokens(
+                f"{scope.event_id}|{scope.performance_id}", _hash(555),
+                datetime.fromisoformat(reserved_times[index].replace("Z", "+00:00")),
+            )}
+            actual = {row["token"] for row in db.execute(
+                "SELECT token FROM mei_artifact_token_owners WHERE job_id=? AND scope_id=? AND signal='ip_window:RESIDENTIAL'",
+                (accepted.job_id, index),
+            )}
+            assert actual == expected
+
+        budget = {"candidates": 0, "member_rows": 0, "evidence_rows": 0}
+        repository._build_exp3_e1_candidates(db, accepted.job_id, manifest, budget)
+        candidate = db.execute(
+            "SELECT candidate_id FROM mei_artifact_candidates WHERE job_id=?",
+            (accepted.job_id,),
+        ).fetchone()
+        assert candidate is not None
+        scope_by_id = {index: scope for index, scope in enumerate(manifest.ledger_scopes)}
+        stored_rows = repository._finalize_candidate(db, accepted.job_id, candidate["candidate_id"], manifest, scope_by_id)
+        assert stored_rows == 2
+        summary_row = db.execute(
+            "SELECT summary_json FROM mei_artifact_candidates WHERE job_id=? AND candidate_id=?",
+            (accepted.job_id, candidate["candidate_id"]),
+        ).fetchone()
+        summary = json.loads(summary_row["summary_json"])
+        assert summary["scoreVersion"] == "score-v3-exp3-continuity"
+        assert summary["scoreBreakdown"]["L"] == pytest.approx(0.3)
+        assert summary["scoreBreakdown"]["R"] == pytest.approx(1 / 3)
+        assert "E2_RESOURCE_RETENTION_UNVERIFIED" in summary["unavailableSignals"]
+        assert "REBOOK_CHAIN" in {reason["code"] for reason in summary["reasons"]}
+
+
+def test_e2_direct_links_require_fresh_device_or_backend_approved_refund_retention(tmp_path):
+    scopes = _scopes()
+    rows = []
+    for scope_index, scope in enumerate(scopes):
+        for account_index, account in enumerate(("a", "b", "c", "d")):
+            signals = {"phoneHash": _hash(100 + scope_index * 4 + account_index)}
+            if account in ("a", "c"):
+                signals.update({
+                    "deviceIdHash": _hash("d"),
+                    "deviceObservedAt": "2025-12-20T00:00:00Z",
+                    "refundAccountHash": _hash("e"),
+                    "refundAccountObservedAt": "2025-12-20T00:00:00Z",
+                    "refundAccountRetentionApprovalId": str(uuid4()),
+                    "refundAccountRetentionPolicyVersion": "provider-policy-v2",
+                    "refundAccountRetentionDays": 30,
+                    "refundAccountRetentionEffectiveFrom": "2025-12-01T00:00:00Z",
+                    "refundAccountRetentionApprovedAt": "2025-12-01T00:00:00Z",
+                })
+            if account == "b":
+                signals.update({
+                    "refundAccountHash": _hash("f"),
+                    "refundAccountObservedAt": "2025-09-01T00:00:00Z",
+                    "refundAccountRetentionApprovalId": str(uuid4()),
+                    "refundAccountRetentionPolicyVersion": "provider-policy-v2",
+                    "refundAccountRetentionDays": 30,
+                    "refundAccountRetentionEffectiveFrom": "2025-08-01T00:00:00Z",
+                    "refundAccountRetentionApprovedAt": "2025-08-01T00:00:00Z",
+                })
+            rows.append(_ticket(scope, account, len(rows) + 1, len(rows) + 1, **signals))
+
+    main_raw, base_manifest = _artifact(scopes, rows)
+    _sidecar, exp3_base = _exp3_quantity_sidecar(base_manifest)
+    payload = exp3_base.model_dump(by_alias=True, mode="json")
+    payload["scoreVersion"] = "score-v3-exp3-continuity"
+    payload["projectionVersion"] = "projection-v3-exp3-continuity-ipwindow-2offset"
+    manifest = MultiEventArtifactManifest.model_validate(payload)
+    repository = MultiEventArtifactJobRepository(tmp_path / "e2-retention.sqlite")
+    accepted = repository.create("e2-retention", manifest)
+    assert repository.start(accepted.job_id)
+    repository.ingest(accepted.job_id, [main_raw], manifest)
+
+    candidates = {"candidate-a": ("a", "b"), "candidate-b": ("c", "d")}
+    scope_by_id = {index: scope for index, scope in enumerate(manifest.ledger_scopes)}
+    with sqlite3.connect(repository.path) as db:
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA foreign_keys=ON")
+        assert db.execute(
+            "SELECT count(*) FROM mei_artifact_exp3_refund_observations WHERE job_id=? AND refund_account_hmac=?",
+            (accepted.job_id, _hash("f")),
+        ).fetchone()[0] == 0
+        for candidate_id, members in candidates.items():
+            db.execute("""
+                INSERT INTO mei_artifact_candidates(job_id,candidate_id,priority_band,score,distinct_account_count,
+                  distinct_event_count,distinct_performance_count,verified_relationship_count,summary_json)
+                VALUES(?,?,'LOW',0,2,2,2,2,'{}')
+            """, (accepted.job_id, candidate_id))
+            db.executemany(
+                "INSERT INTO mei_artifact_candidate_members(job_id,candidate_id,account_id) VALUES(?,?,?)",
+                [(accepted.job_id, candidate_id, _hash(account)) for account in members],
+            )
+            for scope_id, member in enumerate(members):
+                db.execute("""
+                    INSERT INTO mei_artifact_candidate_e1(
+                      job_id,candidate_id,scope_id,cancelled_by_account,reserved_by_account
+                    ) VALUES(?,?,?,?,?)
+                """, (accepted.job_id, candidate_id, scope_id, _hash(member), _hash(members[1])))
+
+        recurrence, available, connected = repository._build_exp3_e2_recurrences(
+            db, accepted.job_id, manifest, scope_by_id,
+        )
+        assert set(connected) == set(candidates)
+        assert set(recurrence) == set(candidates)
+        assert all(candidate_id in available for candidate_id in candidates)
+        links = db.execute(
+            "SELECT source_candidate_id,target_candidate_id,resource_types_json FROM mei_artifact_exp3_e2_candidate_links WHERE job_id=?",
+            (accepted.job_id,),
+        ).fetchall()
+        assert len(links) == 2
+        assert {tuple(sorted(json.loads(link["resource_types_json"]))) for link in links} == {
+            ("device_id_hash", "refund_account_hash"),
+        }
 
 
 def test_async_worker_fetches_and_validates_opt_in_exp3_sidecar_before_analysis(tmp_path, monkeypatch):

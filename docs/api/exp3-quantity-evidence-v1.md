@@ -1,6 +1,6 @@
 # exp3 actual quantity evidence v1
 
-This contract is a separate, opt-in input sidecar for the existing multi-event artifact job. It does not change the exp2 request rows or scoring. The Backend registers an immutable object reference in `exp3QuantityEvidenceArtifact`; Data streams, hashes, validates and stores the sidecar before the existing exp2 analysis runs. The new input format is `multi-event-exp3-evidence-ndjson-v1` and is disabled by default in Backend.
+This contract is a separate, opt-in input sidecar for the existing multi-event artifact job. It does not change the exp2 request rows or scoring. The Backend registers an immutable object reference in `exp3QuantityEvidenceArtifact`; Data streams, hashes, validates and stores the sidecar. The sidecar alone does not enable exp3 scoring. Exp3 is selected only when the artifact manifest explicitly supplies `scoreVersion=score-v3-exp3-continuity` and `projectionVersion=projection-v3-exp3-continuity-ipwindow-2offset`; exp2 remains the normal path.
 
 ## Scope and row model
 
@@ -49,4 +49,10 @@ The approved product text is “계정당 최대 수량을 반복해서 샀습�
 
 ## Activation boundary
 
-The current exp2 request, result, quantity calculation, and 11 regression oracles remain unchanged. This sidecar is carried only by the explicitly versioned exp3 input path. Data validates and stores it but does not consume it for scoring; exp3 scoring remains disabled until Gate B approval and the PR 4 implementation.
+The current exp2 request, result, quantity calculation, and 11 regression oracles remain unchanged. On an explicitly selected exp3 artifact, Data uses sidecar reservation/cancellation events to create directional E1 evidence and uses only `reservedAt` for the two E3 windows. Verified Q uses the sidecar's actual active ticket quantity and confirmed scope policy limit. Cancellations and refunds do not enter Q.
+
+E2 compares only direct candidate pairs inside the same analysis run, tenant, supplier namespace and shared active performance scope. It never merges candidate sets or follows links transitively. A pair qualifies when it shares at least two eligible resource types, or when that pair's verified Q is at least 0.95. A high Q without an eligible shared resource does not create a link. The existing hard hub limits remain in force; no new cutoff is added for refund accounts.
+
+The existing main ticket row accepts optional `deviceObservedAt` and `refundAccountObservedAt`. Refund retention proof uses `refundAccountRetentionApprovalId`, `refundAccountRetentionPolicyVersion`, `refundAccountRetentionDays`, `refundAccountRetentionEffectiveFrom`, optional `refundAccountRetentionEffectiveUntil`, and `refundAccountRetentionApprovedAt`. The device HMAC is eligible only when its observation is no more than 90 days before `analysisAsOf` and not after it. A refund-account HMAC is eligible only with the observation and complete Backend-issued approval proof. Data checks that approval was recorded by `analysisAsOf`, the policy was effective at both the observation and analysis times, and the observation remains inside the declared retention duration. A well-formed but expired refund observation is ignored for E2; inconsistent approval scope or dates reject the artifact. These fields come from the Backend tenant-admin approval record. They do not prove the ticket provider's policy independently; the source and verification basis remain recorded by Backend for review.
+
+`phone_hash` and `address_hash` stay excluded from E2 until an approved retention basis is available for those resource types. Missing or invalid resource proof is not inferred from the analysis period, purchase limit or source snapshot time. Such resources do not create E2 links and E2 retention is reported as unavailable when no eligible resource remains. Candidate-to-candidate E2 links store resource type names only, not resource HMAC values.

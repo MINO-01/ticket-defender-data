@@ -11,6 +11,7 @@ REASON_CODE_BY_SIGNAL = {
     "phone_hash": "SHARED_PHONE",
     "device_id_hash": "SHARED_DEVICE",
     "address_hash": "SHARED_ADDRESS",
+    "REBOOK_CHAIN": "REBOOK_CHAIN",
 }
 
 

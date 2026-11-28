@@ -8,8 +8,9 @@ list containing the entire ledger or result set.
 from __future__ import annotations
 
 import asyncio
+from collections import defaultdict
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import inspect
 import json
@@ -48,6 +49,8 @@ from schemas.exp3_quantity_evidence import (
     Exp3RebookingEventRecord,
 )
 from services.multi_event_candidates import (
+    IP_WINDOW_FAMILY,
+    NORMAL_SHARED_POSSIBLE,
     STABLE_ACCOUNT_COCLUSTER,
     RecurrenceComparisonLimit,
     cocluster_comparison_count,
@@ -72,6 +75,24 @@ from services.track1_scoring_exp2 import (
     damping,
     ip_window_token,
     quantity_context,
+    score_exp2,
+)
+from services.track1_scoring_exp3 import (
+    E2Candidate,
+    E2ResourceObservation,
+    E1Event,
+    E1Relation,
+    PerformanceScope,
+    PROJECTION_VERSION_EXP3,
+    SCORE_VERSION_EXP3,
+    build_e1_relations,
+    e1_coverage,
+    e3_ip_window_tokens,
+    qualified_e2_neighbors,
+    priority_band_exp3,
+    recurrence_r3,
+    shared_e2_resource_types,
+    score_exp3,
 )
 
 
@@ -176,7 +197,7 @@ class MultiEventArtifactJobRepository:
                   job_id TEXT NOT NULL, scope_id INTEGER NOT NULL, row_ordinal INTEGER NOT NULL,
                   account_id TEXT NOT NULL, reservation_no TEXT NOT NULL,
                   seat_zone TEXT, seat_row TEXT, seat_number TEXT,
-                  reserved_at TEXT, paid_at TEXT, account_created_at TEXT,
+                  reserved_at TEXT, paid_at TEXT, account_created_at TEXT, device_observed_at TEXT,
                   PRIMARY KEY(job_id,scope_id,row_ordinal),
                   FOREIGN KEY(job_id,scope_id) REFERENCES mei_artifact_scopes(job_id,scope_id) ON DELETE CASCADE
                 );
@@ -211,6 +232,39 @@ class MultiEventArtifactJobRepository:
                   account_id TEXT NOT NULL, network_type TEXT NOT NULL,
                   PRIMARY KEY(job_id,scope_id,token,account_id,network_type),
                   FOREIGN KEY(job_id,scope_id) REFERENCES mei_artifact_scopes(job_id,scope_id) ON DELETE CASCADE
+                );
+                CREATE TABLE IF NOT EXISTS mei_artifact_ip_observations (
+                  job_id TEXT NOT NULL, scope_id INTEGER NOT NULL, row_ordinal INTEGER NOT NULL,
+                  account_id TEXT NOT NULL, ip_hmac TEXT NOT NULL, network_type TEXT NOT NULL,
+                  PRIMARY KEY(job_id,scope_id,row_ordinal,ip_hmac),
+                  FOREIGN KEY(job_id,scope_id) REFERENCES mei_artifact_scopes(job_id,scope_id) ON DELETE CASCADE
+                );
+                CREATE TABLE IF NOT EXISTS mei_artifact_exp3_ip_window_staging (
+                  job_id TEXT NOT NULL, scope_id INTEGER NOT NULL, token TEXT NOT NULL,
+                  account_id TEXT NOT NULL, network_type TEXT NOT NULL,
+                  PRIMARY KEY(job_id,scope_id,token,account_id,network_type),
+                  FOREIGN KEY(job_id,scope_id) REFERENCES mei_artifact_scopes(job_id,scope_id) ON DELETE CASCADE
+                );
+                CREATE TABLE IF NOT EXISTS mei_artifact_exp3_device_observations (
+                  job_id TEXT NOT NULL, scope_id INTEGER NOT NULL, row_ordinal INTEGER NOT NULL,
+                  account_id TEXT NOT NULL, device_hmac TEXT NOT NULL, observed_at TEXT NOT NULL,
+                  PRIMARY KEY(job_id,scope_id,row_ordinal,account_id,device_hmac),
+                  FOREIGN KEY(job_id,scope_id) REFERENCES mei_artifact_scopes(job_id,scope_id) ON DELETE CASCADE
+                );
+                CREATE TABLE IF NOT EXISTS mei_artifact_exp3_refund_observations (
+                  job_id TEXT NOT NULL, scope_id INTEGER NOT NULL, row_ordinal INTEGER NOT NULL,
+                  account_id TEXT NOT NULL, refund_account_hmac TEXT NOT NULL, observed_at TEXT NOT NULL,
+                  approval_id TEXT NOT NULL, policy_version TEXT NOT NULL, retention_days INTEGER NOT NULL CHECK(retention_days > 0),
+                  effective_from TEXT NOT NULL, effective_until TEXT, approved_at TEXT NOT NULL,
+                  PRIMARY KEY(job_id,scope_id,row_ordinal,account_id,refund_account_hmac),
+                  FOREIGN KEY(job_id,scope_id) REFERENCES mei_artifact_scopes(job_id,scope_id) ON DELETE CASCADE
+                );
+                CREATE TABLE IF NOT EXISTS mei_artifact_exp3_e2_candidate_links (
+                  job_id TEXT NOT NULL, source_candidate_id TEXT NOT NULL, target_candidate_id TEXT NOT NULL,
+                  resource_types_json TEXT NOT NULL,
+                  PRIMARY KEY(job_id,source_candidate_id,target_candidate_id),
+                  FOREIGN KEY(job_id,source_candidate_id) REFERENCES mei_artifact_candidates(job_id,candidate_id) ON DELETE CASCADE,
+                  FOREIGN KEY(job_id,target_candidate_id) REFERENCES mei_artifact_candidates(job_id,candidate_id) ON DELETE CASCADE
                 );
                 CREATE TABLE IF NOT EXISTS mei_artifact_quantities (
                   job_id TEXT NOT NULL, scope_id INTEGER NOT NULL, account_id TEXT NOT NULL,
@@ -251,6 +305,22 @@ class MultiEventArtifactJobRepository:
                   ticket_hmac TEXT NOT NULL, account_hmac TEXT NOT NULL, source_version TEXT NOT NULL,
                   source_as_of TEXT NOT NULL, event_at TEXT, seat_zone TEXT, seat_row TEXT, seat_number TEXT,
                   PRIMARY KEY(job_id,scope_id,event_type,ticket_hmac),
+                  FOREIGN KEY(job_id,scope_id) REFERENCES mei_artifact_scopes(job_id,scope_id) ON DELETE CASCADE
+                );
+                CREATE TABLE IF NOT EXISTS mei_artifact_exp3_e1_relations (
+                  job_id TEXT NOT NULL, scope_id INTEGER NOT NULL, cancelled_by_account TEXT NOT NULL,
+                  reserved_by_account TEXT NOT NULL, distinct_seat_count INTEGER NOT NULL,
+                  repeated INTEGER NOT NULL CHECK(repeated IN (0,1)),
+                  PRIMARY KEY(job_id,scope_id,cancelled_by_account,reserved_by_account),
+                  FOREIGN KEY(job_id,scope_id) REFERENCES mei_artifact_scopes(job_id,scope_id) ON DELETE CASCADE
+                );
+                CREATE INDEX IF NOT EXISTS idx_mei_exp3_e1_pair
+                  ON mei_artifact_exp3_e1_relations(job_id,cancelled_by_account,reserved_by_account,scope_id);
+                CREATE TABLE IF NOT EXISTS mei_artifact_candidate_e1 (
+                  job_id TEXT NOT NULL, candidate_id TEXT NOT NULL, scope_id INTEGER NOT NULL,
+                  cancelled_by_account TEXT NOT NULL, reserved_by_account TEXT NOT NULL,
+                  PRIMARY KEY(job_id,candidate_id,scope_id,cancelled_by_account,reserved_by_account),
+                  FOREIGN KEY(job_id,candidate_id) REFERENCES mei_artifact_candidates(job_id,candidate_id) ON DELETE CASCADE,
                   FOREIGN KEY(job_id,scope_id) REFERENCES mei_artifact_scopes(job_id,scope_id) ON DELETE CASCADE
                 );
                 CREATE TABLE IF NOT EXISTS mei_artifact_excluded_tokens (
@@ -332,7 +402,7 @@ class MultiEventArtifactJobRepository:
                 );
             """)
             existing_columns = {row["name"] for row in db.execute("PRAGMA table_info(mei_artifact_rows)")}
-            for column in ("seat_zone", "seat_row", "seat_number", "reserved_at", "paid_at", "account_created_at"):
+            for column in ("seat_zone", "seat_row", "seat_number", "reserved_at", "paid_at", "account_created_at", "device_observed_at"):
                 if column not in existing_columns:
                     db.execute(f"ALTER TABLE mei_artifact_rows ADD COLUMN {column} TEXT")
 
@@ -431,7 +501,7 @@ class MultiEventArtifactJobRepository:
 
     def clear_stage(self, job_id: str) -> None:
         with _connect(self.path) as db:
-            for table in ("mei_artifact_candidate_cocluster", "mei_artifact_cocluster_members", "mei_artifact_candidate_evidence", "mei_artifact_candidate_scopes", "mei_artifact_candidate_member_reasons", "mei_artifact_candidate_members", "mei_artifact_relationships", "mei_artifact_candidates", "mei_artifact_evidence_members", "mei_artifact_evidence_groups", "mei_artifact_communities", "mei_artifact_quantity_contexts", "mei_artifact_exp3_rebooking_events", "mei_artifact_exp3_account_quantities", "mei_artifact_exp3_quantity_scopes", "mei_artifact_excluded_tokens", "mei_artifact_quantities", "mei_artifact_ip_types", "mei_artifact_token_owners", "mei_artifact_accounts", "mei_artifact_cancelled_tickets", "mei_artifact_rows"):
+            for table in ("mei_artifact_exp3_e2_candidate_links", "mei_artifact_candidate_e1", "mei_artifact_candidate_cocluster", "mei_artifact_cocluster_members", "mei_artifact_candidate_evidence", "mei_artifact_candidate_scopes", "mei_artifact_candidate_member_reasons", "mei_artifact_candidate_members", "mei_artifact_relationships", "mei_artifact_candidates", "mei_artifact_evidence_members", "mei_artifact_evidence_groups", "mei_artifact_communities", "mei_artifact_exp3_e1_relations", "mei_artifact_quantity_contexts", "mei_artifact_exp3_rebooking_events", "mei_artifact_exp3_account_quantities", "mei_artifact_exp3_quantity_scopes", "mei_artifact_excluded_tokens", "mei_artifact_quantities", "mei_artifact_exp3_refund_observations", "mei_artifact_exp3_device_observations", "mei_artifact_exp3_ip_window_staging", "mei_artifact_ip_observations", "mei_artifact_ip_types", "mei_artifact_token_owners", "mei_artifact_accounts", "mei_artifact_cancelled_tickets", "mei_artifact_rows"):
                 db.execute(f"DELETE FROM {table} WHERE job_id=?", (job_id,))
             db.execute("UPDATE mei_artifact_jobs SET input_record_count=0,processed_record_count=0,candidate_count=0,supplier_namespace=NULL,hmac_key_version=NULL WHERE job_id=?", (job_id,))
 
@@ -559,6 +629,78 @@ class MultiEventArtifactJobRepository:
         for scope in manifest.ledger_scopes:
             yield (manifest.analysis_id, manifest.tenant_id, manifest.supplier_namespace, scope.event_id,
                    scope.performance_id, scope.ledger_version_id)
+
+    def prepare_exp3_features(self, job_id: str, manifest: MultiEventArtifactManifest) -> None:
+        """Materialize preregistered reservedAt windows and directional E1 relations."""
+        if manifest.score_version != SCORE_VERSION_EXP3:
+            return
+        with _connect(self.path) as db:
+            db.execute("DELETE FROM mei_artifact_token_owners WHERE job_id=? AND signal LIKE 'ip_window:%'", (job_id,))
+            db.execute("DELETE FROM mei_artifact_exp3_ip_window_staging WHERE job_id=?", (job_id,))
+            observations = db.execute("""
+                SELECT i.scope_id,i.account_id,i.ip_hmac,i.network_type,r.reserved_at,s.event_id,s.performance_id
+                FROM mei_artifact_ip_observations i
+                JOIN mei_artifact_rows r ON r.job_id=i.job_id AND r.scope_id=i.scope_id
+                  AND r.row_ordinal=i.row_ordinal AND r.account_id=i.account_id
+                JOIN mei_artifact_scopes s ON s.job_id=i.job_id AND s.scope_id=i.scope_id
+                WHERE i.job_id=? AND r.reserved_at IS NOT NULL
+                ORDER BY i.scope_id,i.row_ordinal,i.ip_hmac
+            """, (job_id,))
+            for row in observations:
+                reserved_at = datetime.fromisoformat(row["reserved_at"])
+                analysis_scope = f"{row['event_id']}|{row['performance_id']}"
+                for _offset, token in e3_ip_window_tokens(analysis_scope, row["ip_hmac"], reserved_at):
+                    db.execute("""
+                        INSERT OR IGNORE INTO mei_artifact_exp3_ip_window_staging(
+                          job_id,scope_id,token,account_id,network_type
+                        ) VALUES(?,?,?,?,?)
+                    """, (job_id, row["scope_id"], token, row["account_id"], row["network_type"]))
+            windows = db.execute("""
+                SELECT scope_id,token,
+                       CASE WHEN count(DISTINCT network_type)=1 THEN min(network_type) ELSE 'UNKNOWN' END network_type
+                FROM mei_artifact_exp3_ip_window_staging WHERE job_id=?
+                GROUP BY scope_id,token ORDER BY scope_id,token
+            """, (job_id,))
+            for window in windows:
+                signal = f"ip_window:{window['network_type']}"
+                db.execute("""
+                    INSERT OR IGNORE INTO mei_artifact_token_owners(job_id,scope_id,signal,token,account_id)
+                    SELECT job_id,scope_id,?,token,account_id
+                    FROM mei_artifact_exp3_ip_window_staging
+                    WHERE job_id=? AND scope_id=? AND token=?
+                """, (signal, job_id, window["scope_id"], window["token"]))
+
+            for scope in db.execute("SELECT scope_id,event_id,performance_id FROM mei_artifact_scopes WHERE job_id=? ORDER BY scope_id", (job_id,)):
+                event_rows = db.execute("""
+                    SELECT event_type,ticket_hmac,account_hmac,event_at,seat_zone,seat_row,seat_number
+                    FROM mei_artifact_exp3_rebooking_events
+                    WHERE job_id=? AND scope_id=? AND event_type IN ('RESERVATION','CANCELLED')
+                    ORDER BY event_at,ticket_hmac,event_type
+                """, (job_id, scope["scope_id"]))
+                events = []
+                for row in event_rows:
+                    event_at = datetime.fromisoformat(row["event_at"]) if row["event_at"] else None
+                    events.append(E1Event(
+                        tenant_id=manifest.tenant_id,
+                        source_system=manifest.supplier_namespace,
+                        performance_id=scope["performance_id"],
+                        account_hmac=row["account_hmac"],
+                        ticket_hmac=row["ticket_hmac"],
+                        event_type="RESERVATION" if row["event_type"] == "RESERVATION" else "CANCELLATION",
+                        reserved_at=event_at if row["event_type"] == "RESERVATION" else None,
+                        cancelled_at=event_at if row["event_type"] == "CANCELLED" else None,
+                        seat_section=row["seat_zone"], seat_row=row["seat_row"], seat_number=row["seat_number"],
+                    ))
+                try:
+                    relations = build_e1_relations(events)
+                except ValueError as exc:
+                    raise InputRejected("EXP3_E1_RELATION_INVALID") from exc
+                db.executemany("""
+                    INSERT INTO mei_artifact_exp3_e1_relations(
+                      job_id,scope_id,cancelled_by_account,reserved_by_account,distinct_seat_count,repeated
+                    ) VALUES(?,?,?,?,?,?)
+                """, [(job_id, scope["scope_id"], item.cancelled_by_account, item.reserved_by_account,
+                       item.distinct_seat_count, int(item.repeated)) for item in relations])
 
     @staticmethod
     def _ingest_exp3_quantity_line(
@@ -744,6 +886,27 @@ class MultiEventArtifactJobRepository:
             raise InputRejected("HMAC_KEY_VERSION_MIXED")
         supplier_namespace = ticket.supplier_namespace
         key_version = ticket.hmac_key_version
+        if (ticket.device_observed_at is not None
+                and (ticket.device_id_hash is None or ticket.device_observed_at > manifest.analysis_as_of)):
+            raise InputRejected("DEVICE_OBSERVATION_PROVENANCE_INVALID")
+        if ticket.refund_account_observed_at is not None and ticket.refund_account_hash is None:
+            raise InputRejected("REFUND_ACCOUNT_OBSERVATION_PROVENANCE_INVALID")
+        refund_retention_verified = ticket.refund_account_retention_approval_id is not None
+        refund_retention_eligible = False
+        if refund_retention_verified:
+            observed_at = ticket.refund_account_observed_at
+            effective_from = ticket.refund_account_retention_effective_from
+            effective_until = ticket.refund_account_retention_effective_until
+            approved_at = ticket.refund_account_retention_approved_at
+            as_of = manifest.analysis_as_of
+            if (ticket.refund_account_hash is None or observed_at is None or effective_from is None
+                    or approved_at is None or ticket.refund_account_retention_days is None
+                    or ticket.refund_account_retention_policy_version is None
+                    or approved_at > as_of or observed_at > as_of or effective_from > observed_at
+                    or (effective_until is not None and (effective_until <= observed_at or effective_until <= as_of))
+                    or effective_from > as_of):
+                raise InputRejected("REFUND_ACCOUNT_RETENTION_PROVENANCE_INVALID")
+            refund_retention_eligible = observed_at >= as_of - timedelta(days=ticket.refund_account_retention_days)
         row_no += 1
         if row_no > manifest.record_count:
             raise InputRejected("RECORD_COUNT_EXCEEDED")
@@ -751,13 +914,35 @@ class MultiEventArtifactJobRepository:
             db.execute("""
                 INSERT INTO mei_artifact_rows(
                   job_id,scope_id,row_ordinal,account_id,reservation_no,
-                  seat_zone,seat_row,seat_number,reserved_at,paid_at,account_created_at
-                ) VALUES(?,?,?,?,?,?,?,?,?,?,?)
+                  seat_zone,seat_row,seat_number,reserved_at,paid_at,account_created_at,device_observed_at
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
                 """, (job_id, scope_id, ticket.source_row_ordinal, ticket.account_id, ticket.reservation_no,
                       ticket.seat_zone, ticket.seat_row, ticket.seat_number,
                       ticket.reserved_at.isoformat() if ticket.reserved_at is not None else None,
                       ticket.paid_at.isoformat() if ticket.paid_at is not None else None,
-                      ticket.account_created_at.isoformat() if ticket.account_created_at is not None else None))
+                      ticket.account_created_at.isoformat() if ticket.account_created_at is not None else None,
+                      ticket.device_observed_at.isoformat() if ticket.device_observed_at is not None else None))
+            if (manifest.score_version == SCORE_VERSION_EXP3 and ticket.device_id_hash is not None
+                    and ticket.device_observed_at is not None):
+                db.execute("""
+                    INSERT INTO mei_artifact_exp3_device_observations(
+                      job_id,scope_id,row_ordinal,account_id,device_hmac,observed_at
+                    ) VALUES(?,?,?,?,?,?)
+                    """, (job_id, scope_id, ticket.source_row_ordinal, ticket.account_id,
+                          ticket.device_id_hash, ticket.device_observed_at.isoformat()))
+            if manifest.score_version == SCORE_VERSION_EXP3 and refund_retention_eligible:
+                db.execute("""
+                    INSERT INTO mei_artifact_exp3_refund_observations(
+                      job_id,scope_id,row_ordinal,account_id,refund_account_hmac,observed_at,
+                      approval_id,policy_version,retention_days,effective_from,effective_until,approved_at
+                    ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+                    """, (job_id, scope_id, ticket.source_row_ordinal, ticket.account_id,
+                          ticket.refund_account_hash, ticket.refund_account_observed_at.isoformat(),
+                          ticket.refund_account_retention_approval_id, ticket.refund_account_retention_policy_version,
+                          ticket.refund_account_retention_days, ticket.refund_account_retention_effective_from.isoformat(),
+                          ticket.refund_account_retention_effective_until.isoformat()
+                          if ticket.refund_account_retention_effective_until is not None else None,
+                          ticket.refund_account_retention_approved_at.isoformat()))
             db.execute("INSERT OR IGNORE INTO mei_artifact_accounts(job_id,scope_id,account_id) VALUES(?,?,?)",
                        (job_id, scope_id, ticket.account_id))
             for signal in BASE_SIGNALS:
@@ -770,6 +955,10 @@ class MultiEventArtifactJobRepository:
                 network_type = ticket.ip_network_type or "UNKNOWN"
                 db.execute("INSERT OR IGNORE INTO mei_artifact_ip_types(job_id,scope_id,token,account_id,network_type) VALUES(?,?,?,?,?)",
                            (job_id, scope_id, window, ticket.account_id, network_type))
+            if ticket.ip_hash is not None:
+                db.execute("INSERT OR IGNORE INTO mei_artifact_ip_observations(job_id,scope_id,row_ordinal,account_id,ip_hmac,network_type) VALUES(?,?,?,?,?,?)",
+                           (job_id, scope_id, ticket.source_row_ordinal, ticket.account_id,
+                            ticket.ip_hash, ticket.ip_network_type or "UNKNOWN"))
             db.execute("INSERT INTO mei_artifact_quantities(job_id,scope_id,account_id,row_ordinal,quantity,purchase_limit,snapshot_id,policy_version,source_version,row_source_version,status,reason) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
                        (job_id, scope_id, ticket.account_id, ticket.source_row_ordinal,
                         ticket.effective_ticket_quantity, ticket.confirmed_purchase_limit,
@@ -798,9 +987,30 @@ class MultiEventArtifactJobRepository:
     def account_page(self, job_id: str, scope_id: int, offset: int, limit: int) -> list[dict]:
         with _connect(self.path) as db:
             return [dict(row) for row in db.execute("""
-                SELECT DISTINCT o.account_id FROM mei_artifact_token_owners o
-                WHERE o.job_id=? AND o.scope_id=? AND o.projected=1
-                ORDER BY o.account_id LIMIT ? OFFSET ?
+                SELECT account_id FROM (
+                  SELECT DISTINCT o.account_id FROM mei_artifact_token_owners o
+                  WHERE o.job_id=? AND o.scope_id=? AND o.projected=1
+                  UNION
+                  SELECT cancelled_by_account account_id FROM mei_artifact_exp3_e1_relations
+                  WHERE job_id=? AND scope_id=?
+                  UNION
+                  SELECT reserved_by_account account_id FROM mei_artifact_exp3_e1_relations
+                  WHERE job_id=? AND scope_id=?
+                ) ORDER BY account_id LIMIT ? OFFSET ?
+            """, (job_id, scope_id, job_id, scope_id, job_id, scope_id, limit, offset))]
+
+    def e1_edge_page(self, job_id: str, scope_id: int, offset: int, limit: int) -> list[dict]:
+        with _connect(self.path) as db:
+            return [dict(row) for row in db.execute("""
+                SELECT left_account,right_account,
+                       CASE WHEN max(repeated)=1 THEN 0.70 ELSE 0.30 END weight
+                FROM (
+                  SELECT CASE WHEN cancelled_by_account<reserved_by_account THEN cancelled_by_account ELSE reserved_by_account END left_account,
+                         CASE WHEN cancelled_by_account<reserved_by_account THEN reserved_by_account ELSE cancelled_by_account END right_account,
+                         repeated
+                  FROM mei_artifact_exp3_e1_relations WHERE job_id=? AND scope_id=?
+                ) GROUP BY left_account,right_account
+                ORDER BY left_account,right_account LIMIT ? OFFSET ?
             """, (job_id, scope_id, limit, offset))]
 
     def edge_page(self, job_id: str, scope_id: int, offset: int, limit: int) -> list[dict]:
@@ -813,13 +1023,34 @@ class MultiEventArtifactJobRepository:
 
     def graph_scope_count(self, job_id: str, scope_id: int) -> tuple[int, int]:
         with _connect(self.path) as db:
-            account_count = db.execute("SELECT count(DISTINCT account_id) FROM mei_artifact_token_owners WHERE job_id=? AND scope_id=? AND projected=1", (job_id, scope_id)).fetchone()[0]
-            edge_count = db.execute("SELECT count(*) FROM mei_artifact_token_owners WHERE job_id=? AND scope_id=? AND projected=1", (job_id, scope_id)).fetchone()[0]
+            account_count = db.execute("""
+                SELECT count(*) FROM (
+                  SELECT DISTINCT account_id FROM mei_artifact_token_owners WHERE job_id=? AND scope_id=? AND projected=1
+                  UNION
+                  SELECT cancelled_by_account FROM mei_artifact_exp3_e1_relations WHERE job_id=? AND scope_id=?
+                  UNION
+                  SELECT reserved_by_account FROM mei_artifact_exp3_e1_relations WHERE job_id=? AND scope_id=?
+                )
+            """, (job_id, scope_id, job_id, scope_id, job_id, scope_id)).fetchone()[0]
+            token_edges = db.execute("SELECT count(*) FROM mei_artifact_token_owners WHERE job_id=? AND scope_id=? AND projected=1", (job_id, scope_id)).fetchone()[0]
+            e1_edges = db.execute("""
+                SELECT count(*) FROM (
+                  SELECT CASE WHEN cancelled_by_account<reserved_by_account THEN cancelled_by_account ELSE reserved_by_account END left_account,
+                         CASE WHEN cancelled_by_account<reserved_by_account THEN reserved_by_account ELSE cancelled_by_account END right_account
+                  FROM mei_artifact_exp3_e1_relations WHERE job_id=? AND scope_id=?
+                  GROUP BY left_account,right_account
+                )
+            """, (job_id, scope_id)).fetchone()[0]
+            edge_count = token_edges + e1_edges
             return account_count, edge_count
 
     def graph_scope_token_count(self, job_id: str, scope_id: int) -> int:
         with _connect(self.path) as db:
             return db.execute("SELECT count(*) FROM (SELECT signal,token FROM mei_artifact_token_owners WHERE job_id=? AND scope_id=? AND projected=1 GROUP BY signal,token)", (job_id, scope_id)).fetchone()[0]
+
+    def graph_scope_token_edge_count(self, job_id: str, scope_id: int) -> int:
+        with _connect(self.path) as db:
+            return db.execute("SELECT count(*) FROM mei_artifact_token_owners WHERE job_id=? AND scope_id=? AND projected=1", (job_id, scope_id)).fetchone()[0]
 
     def prepare_projected_tokens(self, job_id: str) -> int:
         projected_edges = 0
@@ -933,6 +1164,13 @@ class MultiEventArtifactJobRepository:
 
             # (b) 같은 계정의 반복 동시 군집: 계정 -> (회차, 군집) 역색인
             self._build_cocluster_candidates(db, job_id, manifest, scope_by_id, budget)
+            if manifest.score_version == SCORE_VERSION_EXP3:
+                self._build_exp3_e1_candidates(db, job_id, manifest, budget)
+                e2_recurrences, e2_resource_available, e2_connected = self._build_exp3_e2_recurrences(
+                    db, job_id, manifest, scope_by_id,
+                )
+            else:
+                e2_recurrences, e2_resource_available, e2_connected = {}, set(), set()
 
             candidate_cursor = db.execute("SELECT candidate_id FROM mei_artifact_candidates WHERE job_id=? ORDER BY candidate_id", (job_id,))
             completed_candidates = 0
@@ -945,6 +1183,9 @@ class MultiEventArtifactJobRepository:
                 for item in candidate_batch:
                     additional_relationship_members = self._finalize_candidate(
                         db, job_id, item["candidate_id"], manifest, scope_by_id,
+                        e2_recurrences.get(item["candidate_id"]),
+                        item["candidate_id"] in e2_resource_available,
+                        item["candidate_id"] in e2_connected,
                     )
                     if additional_relationship_members:
                         kept_candidates += 1
@@ -1001,7 +1242,8 @@ class MultiEventArtifactJobRepository:
         evidence_count = db.execute("""
             SELECT (SELECT count(*) FROM mei_artifact_candidate_evidence WHERE job_id=? AND candidate_id=?)
                  + (SELECT count(*) FROM mei_artifact_candidate_cocluster WHERE job_id=? AND candidate_id=?)
-        """, (job_id, candidate_id, job_id, candidate_id)).fetchone()[0]
+                 + (SELECT count(*) FROM mei_artifact_candidate_e1 WHERE job_id=? AND candidate_id=?)
+        """, (job_id, candidate_id, job_id, candidate_id, job_id, candidate_id)).fetchone()[0]
         if evidence_count > MAX_CANDIDATE_EVIDENCE_GROUPS:
             raise MultiEventResourceLimit("CANDIDATE_EVIDENCE_LIMIT_EXCEEDED")
 
@@ -1081,6 +1323,219 @@ class MultiEventArtifactJobRepository:
                 inserted += db.execute("INSERT OR IGNORE INTO mei_artifact_candidate_cocluster(job_id,candidate_id,scope_id) VALUES(?,?,?)",
                                        (job_id, candidate_id, scope_id)).rowcount
             self._charge_evidence(db, job_id, candidate_id, inserted, budget)
+
+    def _build_exp3_e1_candidates(self, db, job_id: str, manifest, budget: dict) -> None:
+        """Seed exact account pairs with E1 relations in at least two performances."""
+        rows = db.execute("""
+            SELECT r.scope_id,
+                   CASE WHEN cancelled_by_account<reserved_by_account THEN cancelled_by_account ELSE reserved_by_account END left_account,
+                   CASE WHEN cancelled_by_account<reserved_by_account THEN reserved_by_account ELSE cancelled_by_account END right_account,
+                   performance_id
+            FROM mei_artifact_exp3_e1_relations r
+            JOIN mei_artifact_scopes s ON s.job_id=r.job_id AND s.scope_id=r.scope_id
+            WHERE r.job_id=?
+            GROUP BY r.scope_id,left_account,right_account,performance_id
+            ORDER BY left_account,right_account,r.scope_id
+        """, (job_id,))
+        groups: dict[tuple[str, str], list[tuple[int, str]]] = {}
+        for row in rows:
+            groups.setdefault((row["left_account"], row["right_account"]), []).append(
+                (row["scope_id"], row["performance_id"]),
+            )
+        for accounts, pair_scopes in sorted(groups.items()):
+            if len({performance for _, performance in pair_scopes}) < 2:
+                continue
+            candidate_id = self._register_candidate(
+                db, job_id, manifest, [{"account_id": accounts[0]}, {"account_id": accounts[1]}], budget,
+            )
+            scope_ids = sorted({scope_id for scope_id, _ in pair_scopes})
+            inserted = 0
+            for scope_id in scope_ids:
+                inserted += db.execute("""
+                    INSERT OR IGNORE INTO mei_artifact_candidate_e1(
+                      job_id,candidate_id,scope_id,cancelled_by_account,reserved_by_account
+                    )
+                    SELECT ?,?,scope_id,cancelled_by_account,reserved_by_account
+                    FROM mei_artifact_exp3_e1_relations
+                    WHERE job_id=? AND scope_id=?
+                      AND ((cancelled_by_account=? AND reserved_by_account=?)
+                        OR (cancelled_by_account=? AND reserved_by_account=?))
+                """, (job_id, candidate_id, job_id, scope_id, accounts[0], accounts[1],
+                      accounts[1], accounts[0])).rowcount
+            self._charge_evidence(db, job_id, candidate_id, inserted, budget)
+
+    def _build_exp3_e2_recurrences(self, db, job_id: str, manifest, scope_by_id):
+        """Use only source-timestamped device observations within the approved 90-day window."""
+        candidate_rows = db.execute(
+            "SELECT candidate_id FROM mei_artifact_candidates WHERE job_id=? ORDER BY candidate_id",
+            (job_id,),
+        ).fetchall()
+        if not candidate_rows:
+            return {}, set(), set()
+
+        candidates = []
+        members_by_candidate: dict[str, set[str]] = {}
+        scope_by_key = {}
+        for scope_id, scope in scope_by_id.items():
+            scope_by_key[scope_id] = PerformanceScope(
+                tenant_id=manifest.tenant_id,
+                source_system=manifest.supplier_namespace,
+                event_id=scope.event_id,
+                performance_id=scope.performance_id,
+            )
+
+        for candidate_row in candidate_rows:
+            candidate_id = candidate_row["candidate_id"]
+            relation_count = db.execute("""
+                SELECT count(*) FROM (
+                  SELECT DISTINCT g.signal,g.scope_id FROM mei_artifact_candidate_evidence ce
+                  JOIN mei_artifact_evidence_groups g
+                    ON g.job_id=ce.job_id AND g.group_id=ce.group_id
+                  WHERE ce.job_id=? AND ce.candidate_id=?
+                  UNION
+                  SELECT ?,scope_id FROM mei_artifact_candidate_cocluster WHERE job_id=? AND candidate_id=?
+                  UNION
+                  SELECT 'REBOOK_CHAIN',scope_id FROM mei_artifact_candidate_e1 WHERE job_id=? AND candidate_id=?
+                )
+            """, (job_id, candidate_id, STABLE_ACCOUNT_COCLUSTER, job_id, candidate_id,
+                  job_id, candidate_id)).fetchone()[0]
+            if relation_count < 2:
+                continue
+            accounts = {row["account_id"] for row in db.execute(
+                "SELECT account_id FROM mei_artifact_candidate_members WHERE job_id=? AND candidate_id=?",
+                (job_id, candidate_id),
+            )}
+            active_rows = db.execute("""
+                SELECT DISTINCT r.scope_id,r.account_id
+                FROM mei_artifact_rows r
+                JOIN mei_artifact_candidate_members cm
+                  ON cm.job_id=r.job_id AND cm.candidate_id=? AND cm.account_id=r.account_id
+                WHERE r.job_id=? ORDER BY r.scope_id,r.account_id
+            """, (candidate_id, job_id)).fetchall()
+            account_scopes: dict[int, set[str]] = defaultdict(set)
+            for row in active_rows:
+                account_scopes[row["scope_id"]].add(row["account_id"])
+            selected_scope_ids = sorted(account_scopes)
+            active_scopes = tuple(scope_by_key[index] for index in selected_scope_ids)
+
+            verified_q = None
+            ratios: list[float] = []
+            q_complete = bool(selected_scope_ids)
+            for scope_id in selected_scope_ids:
+                scope_manifest_row = db.execute("""
+                    SELECT manifest_json FROM mei_artifact_exp3_quantity_scopes
+                    WHERE job_id=? AND scope_id=?
+                """, (job_id, scope_id)).fetchone()
+                if scope_manifest_row is None:
+                    q_complete = False
+                    break
+                scope_manifest = Exp3QuantityScopeManifest.model_validate_json(scope_manifest_row["manifest_json"])
+                if not scope_manifest.q_can_use_verified_policy or not scope_manifest.confirmed_purchase_limit:
+                    q_complete = False
+                    break
+                quantity_rows = db.execute("""
+                    SELECT account_hmac,actual_ticket_quantity
+                    FROM mei_artifact_exp3_account_quantities WHERE job_id=? AND scope_id=?
+                """, (job_id, scope_id)).fetchall()
+                expected_accounts = account_scopes[scope_id]
+                quantities = {row["account_hmac"]: row["actual_ticket_quantity"] for row in quantity_rows
+                              if row["account_hmac"] in expected_accounts}
+                if set(quantities) != expected_accounts:
+                    q_complete = False
+                    break
+                ratios.extend(min(quantities[account] / scope_manifest.confirmed_purchase_limit, 1.0)
+                              for account in sorted(expected_accounts))
+            if q_complete and ratios:
+                verified_q = sum(sorted(ratios)) / len(ratios)
+            members_by_candidate[candidate_id] = accounts
+            candidates.append(E2Candidate(
+                candidate_id=candidate_id,
+                analysis_run_id=job_id,
+                tenant_id=manifest.tenant_id,
+                source_system=manifest.supplier_namespace,
+                active_scopes=active_scopes,
+                verified_q=verified_q,
+            ))
+
+        observations = []
+        available_accounts_by_scope: set[tuple[PerformanceScope, str]] = set()
+        for row in db.execute("""
+            SELECT o.scope_id,o.account_id,o.device_hmac resource_hmac,o.observed_at,
+                   'device_id_hash' resource_type,NULL retention_days,NULL effective_from,
+                   NULL effective_until,NULL approved_at
+            FROM mei_artifact_exp3_device_observations o WHERE o.job_id=?
+            UNION ALL
+            SELECT o.scope_id,o.account_id,o.refund_account_hmac resource_hmac,o.observed_at,
+                   'refund_account_hash' resource_type,o.retention_days,o.effective_from,
+                   o.effective_until,o.approved_at
+            FROM mei_artifact_exp3_refund_observations o WHERE o.job_id=?
+            ORDER BY scope_id,account_id,resource_type,resource_hmac,observed_at
+        """, (job_id, job_id)):
+            observed_at = datetime.fromisoformat(row["observed_at"])
+            if observed_at.tzinfo is None or observed_at.utcoffset() is None:
+                continue
+            observed_utc = observed_at.astimezone(timezone.utc)
+            analysis_utc = manifest.analysis_as_of.astimezone(timezone.utc)
+            if row["resource_type"] == "device_id_hash":
+                if not analysis_utc - timedelta(days=90) <= observed_utc <= analysis_utc:
+                    continue
+            else:
+                effective_from = datetime.fromisoformat(row["effective_from"])
+                effective_until = datetime.fromisoformat(row["effective_until"]) if row["effective_until"] else None
+                approved_at = datetime.fromisoformat(row["approved_at"])
+                if (effective_from.tzinfo is None or effective_from.utcoffset() is None
+                        or approved_at.tzinfo is None or approved_at.utcoffset() is None
+                        or (effective_until is not None and (effective_until.tzinfo is None or effective_until.utcoffset() is None))
+                        or approved_at.astimezone(timezone.utc) > analysis_utc
+                        or effective_from.astimezone(timezone.utc) > observed_utc
+                        or effective_from.astimezone(timezone.utc) > analysis_utc
+                        or (effective_until is not None and effective_until.astimezone(timezone.utc) <= max(observed_utc, analysis_utc))
+                        or observed_utc < analysis_utc - timedelta(days=row["retention_days"])):
+                    continue
+            scope = scope_by_key[row["scope_id"]]
+            observations.append(E2ResourceObservation(
+                scope=scope,
+                account_hmac=row["account_id"],
+                resource_type=row["resource_type"],
+                resource_hmac=row["resource_hmac"],
+                active_record=True,
+                retention_verified=True,
+                hmac_scope_verified=True,
+            ))
+            available_accounts_by_scope.add((scope, row["account_id"]))
+
+        scope_account_counts = {}
+        for scope_id, scope in scope_by_key.items():
+            count = db.execute("""
+                SELECT count(DISTINCT account_id) FROM mei_artifact_rows WHERE job_id=? AND scope_id=?
+            """, (job_id, scope_id)).fetchone()[0]
+            if count:
+                scope_account_counts[scope] = count
+
+        shared = shared_e2_resource_types(candidates, members_by_candidate, observations, scope_account_counts)
+        neighbors = qualified_e2_neighbors(candidates, shared)
+        recurrences = {
+            candidate.candidate_id: recurrence_r3(candidate.candidate_id, candidates, neighbors)
+            for candidate in candidates
+        }
+        available_accounts = {account for _scope, account in available_accounts_by_scope}
+        available_candidates = {
+            candidate.candidate_id for candidate in candidates
+            if members_by_candidate[candidate.candidate_id].intersection(available_accounts)
+        }
+        connected_candidates: set[str] = set()
+        for (left_id, right_id), resource_types in sorted(shared.items()):
+            for source_id, target_id in ((left_id, right_id), (right_id, left_id)):
+                if target_id not in neighbors.get(source_id, frozenset()):
+                    continue
+                connected_candidates.update((source_id, target_id))
+                db.execute("""
+                    INSERT OR REPLACE INTO mei_artifact_exp3_e2_candidate_links(
+                      job_id,source_candidate_id,target_candidate_id,resource_types_json
+                    ) VALUES(?,?,?,?)
+                """, (job_id, source_id, target_id,
+                      json.dumps(sorted(resource_types), separators=(",", ":"))))
+        return recurrences, available_candidates, connected_candidates
 
     @staticmethod
     def _build_quantity_contexts(db, job_id: str, scope_by_id) -> None:
@@ -1346,6 +1801,16 @@ class MultiEventArtifactJobRepository:
             if owner_rows > MAX_CANDIDATE_EVIDENCE_ROWS:
                 raise MultiEventResourceLimit("CANDIDATE_REASON_ROW_LIMIT_EXCEEDED")
         flush()
+        e1_rows = db.execute("""
+            SELECT e.scope_id,e.cancelled_by_account,e.reserved_by_account,s.performance_id
+            FROM mei_artifact_candidate_e1 e
+            JOIN mei_artifact_scopes s ON s.job_id=e.job_id AND s.scope_id=e.scope_id
+            WHERE e.job_id=? AND e.candidate_id=?
+            ORDER BY e.scope_id,e.cancelled_by_account,e.reserved_by_account
+        """, (job_id, candidate_id))
+        for row in e1_rows:
+            groups.append(("REBOOK_CHAIN", row["performance_id"],
+                           {row["cancelled_by_account"], row["reserved_by_account"]}))
         return groups
 
     @staticmethod
@@ -1391,7 +1856,44 @@ class MultiEventArtifactJobRepository:
         return {account: performances for account, performances in result.items() if len(performances) >= 2}
 
     @staticmethod
-    def _finalize_candidate(db, job_id, candidate_id, manifest, scope_by_id) -> int:
+    def _exp3_candidate_quantity(db, job_id: str, candidate_id: str, scope_ids: list[int]):
+        """Use actual active quantity only when every candidate scope proves Q eligibility."""
+        if not scope_ids:
+            return quantity_context(None, "EXP3_QUANTITY_SCOPE_MISSING")
+        marks = ",".join("?" for _ in scope_ids)
+        manifests = db.execute(f"""
+            SELECT scope_id,manifest_json FROM mei_artifact_exp3_quantity_scopes
+            WHERE job_id=? AND scope_id IN ({marks}) ORDER BY scope_id
+        """, (job_id, *scope_ids)).fetchall()
+        if len(manifests) != len(scope_ids):
+            return quantity_context(None, "EXP3_QUANTITY_SCOPE_MISSING")
+        scope_manifests = [Exp3QuantityScopeManifest.model_validate_json(row["manifest_json"]) for row in manifests]
+        if any(not item.q_can_use_verified_policy for item in scope_manifests):
+            return quantity_context(None, "EXP3_QUANTITY_OR_POLICY_UNVERIFIED")
+        rows = db.execute(f"""
+            SELECT q.actual_ticket_quantity,m.manifest_json
+            FROM mei_artifact_exp3_account_quantities q
+            JOIN mei_artifact_candidate_members cm
+              ON cm.job_id=q.job_id AND cm.account_id=q.account_hmac AND cm.candidate_id=?
+            JOIN mei_artifact_exp3_quantity_scopes m ON m.job_id=q.job_id AND m.scope_id=q.scope_id
+            WHERE q.job_id=? AND q.scope_id IN ({marks})
+            ORDER BY q.scope_id,q.account_hmac
+        """, (candidate_id, job_id, *scope_ids)).fetchall()
+        ratios = []
+        for row in rows:
+            scope_manifest = Exp3QuantityScopeManifest.model_validate_json(row["manifest_json"])
+            if not scope_manifest.q_can_use_verified_policy or not scope_manifest.confirmed_purchase_limit:
+                return quantity_context(None, "EXP3_QUANTITY_OR_POLICY_UNVERIFIED")
+            ratios.append(min(row["actual_ticket_quantity"] / scope_manifest.confirmed_purchase_limit, 1.0))
+        if not ratios:
+            return quantity_context(None, "EXP3_ACTIVE_QUANTITY_NOT_PRESENT")
+        return quantity_context(sum(sorted(ratios)) / len(ratios), "ACTUAL_ACTIVE_QUANTITY_POLICY_VERIFIED")
+
+    @staticmethod
+    def _finalize_candidate(db, job_id, candidate_id, manifest, scope_by_id,
+                            e2_recurrence: float | None = None,
+                            e2_resource_available: bool = False,
+                            e2_connected: bool = False) -> int:
         member_count = db.execute("SELECT count(*) FROM mei_artifact_candidate_members WHERE job_id=? AND candidate_id=?", (job_id, candidate_id)).fetchone()[0]
         if member_count < 2 or member_count > MAX_CANDIDATE_MEMBERS:
             raise MultiEventResourceLimit("CANDIDATE_MEMBER_LIMIT_EXCEEDED")
@@ -1401,8 +1903,11 @@ class MultiEventArtifactJobRepository:
             WHERE ce.job_id=? AND ce.candidate_id=?
             UNION
             SELECT ?,scope_id FROM mei_artifact_candidate_cocluster WHERE job_id=? AND candidate_id=?
+            UNION
+            SELECT 'REBOOK_CHAIN',scope_id FROM mei_artifact_candidate_e1 WHERE job_id=? AND candidate_id=?
             ORDER BY 1,2
-        """, (job_id, candidate_id, STABLE_ACCOUNT_COCLUSTER, job_id, candidate_id)).fetchall()
+        """, (job_id, candidate_id, STABLE_ACCOUNT_COCLUSTER, job_id, candidate_id,
+              job_id, candidate_id)).fetchall()
         if len(relation_rows) < 2 or len(relation_rows) > MAX_CANDIDATE_EVIDENCE_GROUPS:
             raise MultiEventResourceLimit("CANDIDATE_EVIDENCE_LIMIT_EXCEEDED")
         scopes_by_type: dict[str, list[int]] = {}
@@ -1493,13 +1998,89 @@ class MultiEventArtifactJobRepository:
                 quantity_reason = "MULTIPLE_QUANTITY_UNCERTAINTY_REASONS"
             quantity = quantity_context(None, quantity_reason)
 
-        evaluation = evaluate_candidate(
-            member_count, [(scope.event_id, scope.performance_id) for scope in source_scopes], link, quantity,
-        )
-        if evaluation is None:
-            db.execute("DELETE FROM mei_artifact_candidates WHERE job_id=? AND candidate_id=?", (job_id, candidate_id))
-            return 0
-        score = evaluation.score
+        if manifest.score_version == SCORE_VERSION_EXP3:
+            quantity = MultiEventArtifactJobRepository._exp3_candidate_quantity(
+                db, job_id, candidate_id, scope_ids,
+            )
+
+        distinct_event_count = len({scope.event_id for scope in source_scopes})
+        distinct_performance_count = len({scope.performance_id for scope in source_scopes})
+        if manifest.score_version == SCORE_VERSION_EXP3:
+            base_score = score_exp2(
+                member_count, link.coverage, link.mean_damping, quantity,
+                p_count=max(1, distinct_performance_count), excluded_signals=link.excluded_signals,
+            )
+            member_accounts = [row["account_id"] for row in db.execute(
+                "SELECT account_id FROM mei_artifact_candidate_members WHERE job_id=? AND candidate_id=? ORDER BY account_id",
+                (job_id, candidate_id),
+            )]
+            e1_rows = db.execute("""
+                SELECT e.scope_id,e.cancelled_by_account,e.reserved_by_account,e.distinct_seat_count,e.repeated
+                FROM mei_artifact_exp3_e1_relations e
+                JOIN mei_artifact_candidate_members left_member
+                  ON left_member.job_id=e.job_id AND left_member.candidate_id=?
+                 AND left_member.account_id=e.cancelled_by_account
+                JOIN mei_artifact_candidate_members right_member
+                  ON right_member.job_id=e.job_id AND right_member.candidate_id=?
+                 AND right_member.account_id=e.reserved_by_account
+                JOIN mei_artifact_candidate_scopes cs
+                  ON cs.job_id=e.job_id AND cs.candidate_id=? AND cs.scope_id=e.scope_id
+                WHERE e.job_id=? ORDER BY e.scope_id,e.cancelled_by_account,e.reserved_by_account
+            """, (candidate_id, candidate_id, candidate_id, job_id))
+            e1_relations = [E1Relation(
+                tenant_id=manifest.tenant_id, source_system=manifest.supplier_namespace,
+                performance_id=scope_by_id[row["scope_id"]].performance_id,
+                cancelled_by_account=row["cancelled_by_account"], reserved_by_account=row["reserved_by_account"],
+                distinct_seat_count=row["distinct_seat_count"], repeated=bool(row["repeated"]),
+            ) for row in e1_rows]
+            e1 = e1_coverage(
+                member_accounts, e1_relations, tenant_id=manifest.tenant_id,
+                source_system=manifest.supplier_namespace,
+            )
+            active_performance_count = db.execute("""
+                SELECT count(DISTINCT s.performance_id)
+                FROM mei_artifact_candidate_scopes cs
+                JOIN mei_artifact_scopes s ON s.job_id=cs.job_id AND s.scope_id=cs.scope_id
+                JOIN mei_artifact_rows r ON r.job_id=cs.job_id AND r.scope_id=cs.scope_id
+                JOIN mei_artifact_candidate_members cm
+                  ON cm.job_id=r.job_id AND cm.candidate_id=cs.candidate_id AND cm.account_id=r.account_id
+                WHERE cs.job_id=? AND cs.candidate_id=?
+            """, (job_id, candidate_id)).fetchone()[0]
+            recurrence = (min(max((active_performance_count - 1) / 3.0, 0.0), 1.0)
+                          if e2_recurrence is None else e2_recurrence)
+            score = score_exp3(member_count, base_score.link, e1, quantity, recurrence)
+            priority_band = priority_band_exp3(score.score)
+            available_signals = set(base_score.available_signals)
+            if e1.link > 0:
+                available_signals.add("REBOOK_CHAIN")
+            if e2_connected:
+                available_signals.add("RESOURCE_CONTINUITY")
+            unavailable_signals = [signal for signal in sorted(BASE_SIGNALS) if signal not in base_score.available_signals]
+            if not any(signal.startswith("ip_window:") for signal in base_score.available_signals):
+                unavailable_signals.append(IP_WINDOW_FAMILY)
+            if not e2_resource_available:
+                unavailable_signals.append("E2_RESOURCE_RETENTION_UNVERIFIED")
+            excluded_signals = list(base_score.excluded_signals)
+            normal_sharing = [NORMAL_SHARED_POSSIBLE] if available_signals else []
+            score_values = score
+            priority_band_value = priority_band
+        else:
+            evaluation = evaluate_candidate(
+                member_count, [(scope.event_id, scope.performance_id) for scope in source_scopes], link, quantity,
+            )
+            if evaluation is None:
+                db.execute("DELETE FROM mei_artifact_candidates WHERE job_id=? AND candidate_id=?", (job_id, candidate_id))
+                return 0
+            score = evaluation.score
+            priority_band = evaluation.priority_band
+            distinct_event_count = evaluation.distinct_event_count
+            distinct_performance_count = evaluation.distinct_performance_count
+            available_signals = set(evaluation.available_signals)
+            unavailable_signals = list(evaluation.unavailable_signals)
+            excluded_signals = list(evaluation.excluded_signals)
+            normal_sharing = list(evaluation.normal_sharing_possibilities)
+            score_values = score
+            priority_band_value = priority_band
 
         reason_groups = MultiEventArtifactJobRepository._candidate_reason_groups(
             db, job_id, candidate_id, scope_ids, scope_counts, scope_by_id,
@@ -1531,23 +2112,23 @@ class MultiEventArtifactJobRepository:
 
         summary = MultiEventCandidateSummary(
             candidateId=candidate_id,
-            priorityBand=evaluation.priority_band,
+            priorityBand=priority_band_value,
             scoreVersion=manifest.score_version,
             projectionVersion=manifest.projection_version,
             distinctAccountCount=member_count,
-            distinctEventCount=evaluation.distinct_event_count,
-            distinctPerformanceCount=evaluation.distinct_performance_count,
+            distinctEventCount=distinct_event_count,
+            distinctPerformanceCount=distinct_performance_count,
             verifiedRelationshipCount=len(relation_rows),
             sourceScopes=source_scopes,
-            availableSignals=list(evaluation.available_signals),
-            excludedSignals=list(evaluation.excluded_signals),
-            unavailableSignals=list(evaluation.unavailable_signals),
-            normalSharingPossibilities=list(evaluation.normal_sharing_possibilities),
+            availableSignals=sorted(available_signals),
+            excludedSignals=sorted(excluded_signals),
+            unavailableSignals=sorted(set(unavailable_signals)),
+            normalSharingPossibilities=normal_sharing,
             reasons=candidate_reasons,
             scoreBreakdown=MultiEventScoreBreakdown(
-                L=score.link, G=score.size, B=score.behavior, Q=score.quantity,
-                R=score.recurrence, score=score.score,
-                quantityStatus=score.quantity_status, quantityReason=score.quantity_reason,
+                L=score_values.link, G=score_values.size, B=score_values.behavior, Q=score_values.quantity,
+                R=score_values.recurrence, score=score_values.score,
+                quantityStatus=score_values.quantity_status, quantityReason=score_values.quantity_reason,
             ),
         )
         db.execute("""
@@ -1756,6 +2337,7 @@ class MultiEventArtifactJobService:
                     store.iter_bytes(quantity_artifact.object_key, quantity_artifact.object_version),
                     manifest, quantity_artifact,
                 )
+                await asyncio.to_thread(self.repository.prepare_exp3_features, job_id, manifest)
             algorithm = await graph_service.analyze_multi_event_artifact(self.repository, job_id, manifest)
             await asyncio.to_thread(self.repository.build_results, job_id, manifest, algorithm)
             self.repository.transition(job_id, "COMPLETED", algorithm=algorithm)

@@ -24,6 +24,15 @@ RequestScoreVersion = Literal[
     "score-v2-exp2-multi-performance-recurrence",
     "score-v2-exp2-multi-event-recurrence",
 ]
+ArtifactScoreVersion = Literal[
+    "score-v2-exp2-multi-performance-recurrence",
+    "score-v2-exp2-multi-event-recurrence",
+    "score-v3-exp3-continuity",
+]
+ArtifactProjectionVersion = Literal[
+    "projection-v2.2-exp2-ipwindow-softhub",
+    "projection-v3-exp3-continuity-ipwindow-2offset",
+]
 RETIRED_SCORE_VERSIONS = frozenset({"score-v2-exp2-multi-event-recurrence"})
 # 저장된 작업 manifest를 다시 읽을 때만 퇴역 점수 버전을 허용하는 검증 context 키입니다.
 STORED_CONTEXT = {"allowStoredRetiredScoreVersion": True}
@@ -97,6 +106,14 @@ class MultiEventTicketInput(BaseModel):
     reserved_at: AwareDatetime | None = Field(default=None, alias="reservedAt")
     paid_at: AwareDatetime | None = Field(default=None, alias="paidAt")
     account_created_at: AwareDatetime | None = Field(default=None, alias="accountCreatedAt")
+    device_observed_at: AwareDatetime | None = Field(default=None, alias="deviceObservedAt")
+    refund_account_observed_at: AwareDatetime | None = Field(default=None, alias="refundAccountObservedAt")
+    refund_account_retention_approval_id: UUIDText | None = Field(default=None, alias="refundAccountRetentionApprovalId")
+    refund_account_retention_policy_version: ShortText | None = Field(default=None, alias="refundAccountRetentionPolicyVersion")
+    refund_account_retention_days: StrictInt | None = Field(default=None, alias="refundAccountRetentionDays", ge=1)
+    refund_account_retention_effective_from: AwareDatetime | None = Field(default=None, alias="refundAccountRetentionEffectiveFrom")
+    refund_account_retention_effective_until: AwareDatetime | None = Field(default=None, alias="refundAccountRetentionEffectiveUntil")
+    refund_account_retention_approved_at: AwareDatetime | None = Field(default=None, alias="refundAccountRetentionApprovedAt")
     effective_ticket_quantity: StrictInt | None = Field(default=None, alias="effectiveTicketQuantity", ge=1, le=100)
     confirmed_purchase_limit: StrictInt | None = Field(default=None, alias="confirmedPurchaseLimit", ge=1, le=100)
     quantity_policy_snapshot_id: UUIDText | None = Field(default=None, alias="quantityPolicySnapshotId")
@@ -118,6 +135,25 @@ class MultiEventTicketInput(BaseModel):
     def validate_tokens(self):
         if self.ip_network_type is not None and self.ip_hash is None:
             raise PydanticCustomError("invalid_ip_network_type", "ipNetworkType requires ipHash")
+        if self.refund_account_observed_at is not None and self.refund_account_hash is None:
+            raise PydanticCustomError("invalid_refund_observation", "refundAccountObservedAt requires refundAccountHash")
+        retention_values = (
+            self.refund_account_retention_approval_id,
+            self.refund_account_retention_policy_version,
+            self.refund_account_retention_days,
+            self.refund_account_retention_effective_from,
+            self.refund_account_retention_effective_until,
+            self.refund_account_retention_approved_at,
+        )
+        if any(value is not None for value in retention_values):
+            if (any(value is None for value in retention_values[:4])
+                    or retention_values[5] is None
+                    or self.refund_account_hash is None
+                    or self.refund_account_observed_at is None):
+                raise PydanticCustomError("incomplete_refund_retention_provenance", "Refund retention proof requires a hashed resource and observation time")
+            if (self.refund_account_retention_effective_until is not None
+                    and self.refund_account_retention_effective_until <= self.refund_account_retention_effective_from):
+                raise PydanticCustomError("invalid_refund_retention_period", "Refund retention policy validity must be ordered")
         if not any((self.payment_hash, self.address_hash, self.device_id_hash, self.ip_hash,
                     self.refund_account_hash, self.phone_hash)):
             raise PydanticCustomError("missing_connection_token", "At least one connection token is required")
@@ -268,8 +304,8 @@ class MultiEventArtifactManifest(BaseModel):
     analysis_as_of: AwareDatetime = Field(alias="analysisAsOf")
     analysis_start_at: AwareDatetime = Field(alias="analysisStartAt")
     analysis_end_at: AwareDatetime = Field(alias="analysisEndAt")
-    score_version: RequestScoreVersion = Field(alias="scoreVersion")
-    projection_version: Literal["projection-v2.2-exp2-ipwindow-softhub"] = Field(alias="projectionVersion")
+    score_version: ArtifactScoreVersion = Field(alias="scoreVersion")
+    projection_version: ArtifactProjectionVersion = Field(alias="projectionVersion")
     supplier_namespace: ShortText = Field(alias="supplierNamespace")
     hmac_purpose: Literal["TRACK1_CONNECTION"] = Field(alias="hmacPurpose")
     hmac_key_version: ShortText = Field(alias="hmacKeyVersion")
@@ -296,6 +332,11 @@ class MultiEventArtifactManifest(BaseModel):
         if ((self.input_format_version == "multi-event-exp3-evidence-ndjson-v1")
                 != (self.exp3_quantity_evidence_artifact is not None)):
             raise PydanticCustomError("INVALID_EXP3_QUANTITY_SIDECAR_BINDING", "exp3 evidence input requires its separate quantity evidence sidecar")
+        exp3_selected = self.score_version == "score-v3-exp3-continuity"
+        if exp3_selected and self.input_format_version != "multi-event-exp3-evidence-ndjson-v1":
+            raise PydanticCustomError("INVALID_EXP3_SCORE_INPUT_BINDING", "exp3 score requires the explicit exp3 evidence input format")
+        if exp3_selected != (self.projection_version == "projection-v3-exp3-continuity-ipwindow-2offset"):
+            raise PydanticCustomError("INVALID_EXP3_PROJECTION_BINDING", "exp3 score requires its preregistered graph projection")
         scope_keys = [scope.key for scope in self.ledger_scopes]
         if len(scope_keys) != len(set(scope_keys)):
             raise PydanticCustomError("duplicate_ledger_scope", "Ledger scopes must be unique")
@@ -372,8 +413,8 @@ class MultiEventCandidateSummary(BaseModel):
     candidate_id: str = Field(alias="candidateId", min_length=1, max_length=128)
     priority_band: Literal["HIGH", "MEDIUM", "LOW"] = Field(alias="priorityBand")
     # 이전 점수 버전으로 저장된 작업 결과도 읽기 전용으로 조회할 수 있어야 합니다.
-    score_version: RequestScoreVersion = Field(alias="scoreVersion")
-    projection_version: Literal["projection-v2.2-exp2-ipwindow-softhub"] = Field(alias="projectionVersion")
+    score_version: ArtifactScoreVersion = Field(alias="scoreVersion")
+    projection_version: ArtifactProjectionVersion = Field(alias="projectionVersion")
     distinct_account_count: StrictInt = Field(alias="distinctAccountCount", ge=2)
     distinct_event_count: StrictInt = Field(alias="distinctEventCount", ge=1)
     distinct_performance_count: StrictInt = Field(alias="distinctPerformanceCount", ge=2)

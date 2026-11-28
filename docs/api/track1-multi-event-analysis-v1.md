@@ -107,6 +107,23 @@ opaque 객체 이름이다.
   `CANCELLED_TICKET` 레코드를 받는다. `multi-event-exp3-evidence-ndjson-v1`은 main artifact의
   기존 v1/v2 행 계약을 그대로 유지하면서 exp3 수량/E1 sidecar object reference만 추가한다.
   sidecar를 켰다는 이유로 기존 취소 행 전송 설정이나 exp2 artifact 내용을 바꾸지 않는다.
+- exp3 점수 계산은 artifact manifest에서 `scoreVersion=score-v3-exp3-continuity`와
+  `projectionVersion=projection-v3-exp3-continuity-ipwindow-2offset`를 함께 명시할 때만
+  선택된다. 그 경우 `inputFormatVersion`은 `multi-event-exp3-evidence-ndjson-v1`이어야 하며,
+  sidecar object ref가 필수다. exp2 버전과 작은 JSON 호환 API는 exp2 전용이다.
+- E3는 각 main artifact 행의 `reservedAt`으로 두 개의 600초 창을 계산한다. `reservedAt`이
+  없으면 E3 토큰을 만들지 않는다. `purchasedAt`이나 `paidAt`으로 대체하지 않는다.
+- exp3 E2는 `deviceIdHash`/`deviceObservedAt` 및
+  `refundAccountHash`/`refundAccountObservedAt`를 사용한다. 기기 관측은 `analysisAsOf` 이전
+  90일 안에 있어야 한다. 환불 계좌 관측은 Backend tenant-admin 승인 기록에서 받은
+  `refundAccountRetentionApprovalId`, 정책 버전, 보유 일수, 유효 시작/종료 시각, 승인 시각이
+  모두 있어야 한다. Data는 승인 시각이 `analysisAsOf` 이내이고 정책이 관측 시각과 분석
+  기준 시각에 모두 유효한지, 관측값이 승인된 보유기간 안에 있는지 검사한다. 형식은 맞지만
+  만료된 관측은 E2에서 제외하고, 승인 범위나 날짜가 모순되면 artifact를 거절한다.
+  연락처와 주소는 승인된 보유기간 근거가 없어 E2에서 제외한다. 유효한 공유 자원이 없는
+  후보쌍은 Q가 높아도 E2 연결을 만들지 않는다. E2는 동일 분석, tenant, 예매처와 공유 회차
+  범위의 직접 후보쌍에만 적용하며 후보 집합을 합치거나 전이 연결하지 않는다. exp2 입력과
+  점수는 그대로 유지한다. 필드와 검증 규칙의 상세는 `exp3-quantity-evidence-v1.md`를 따른다.
 - 각 활성 NDJSON 행은 기존 `MultiEventTicketInput` 별칭과 위 선택 메타데이터를 지원하고 artifact
   전용으로 `sourceRowOrdinal`을 필수화한다. ordinal은 각 고정 원장 scope에서 유일해야 한다. 행의
   supplier, purpose, key version, event/performance/version은 manifest와 일치해야 한다.

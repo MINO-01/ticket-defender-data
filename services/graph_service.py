@@ -17,6 +17,7 @@ from services.track1_scoring import (
 )
 from services.track1_bulk_jobs import GdsResourceExhausted, JobCancelled
 from services.track1_scoring_exp2 import build_account_token_graph_exp2, PROJECTION_VERSION_EXP2, SCORE_VERSION_EXP2
+from services.track1_scoring_exp3 import Exp3Graph, PROJECTION_VERSION_EXP3, SCORE_VERSION_EXP3
 
 logger = logging.getLogger(__name__)
 
@@ -226,6 +227,85 @@ class GraphService:
                 communities[scope.key] = scope_communities
             return communities, algorithm_version
 
+    async def analyze_exp3_graph(self, graph: Exp3Graph):
+        """Run GDS Louvain on one exp3 graph with account-account E1 edges."""
+
+        async with self.driver.session() as session:
+            try:
+                version_record = await (await session.run("RETURN gds.version() AS version")).single()
+            except Neo4jError:
+                raise GraphAnalysisUnavailable("GDS is unavailable") from None
+            if not version_record or not version_record["version"]:
+                raise GraphAnalysisUnavailable("GDS version is unavailable")
+            algorithm_version = (
+                f"gds-{version_record['version']};{PROJECTION_VERSION_EXP3};{SCORE_VERSION_EXP3}"
+            )
+            if not graph.edges:
+                return [], algorithm_version
+
+            graph_name = f"track1_exp3_{uuid.uuid4().hex}"
+            projection_created = False
+            failure = None
+            try:
+                projection_created = True
+                projected = await session.run(
+                    """
+                    UNWIND $edges AS edge
+                    WITH gds.graph.project(
+                        $graph_name, edge.source, edge.target,
+                        {sourceNodeProperties:{accountIndex:edge.account_index},
+                         targetNodeProperties:{accountIndex:edge.target_account_index},
+                         relationshipType:'SIGNAL',
+                         relationshipProperties:{weight:edge.weight}},
+                        {undirectedRelationshipTypes:['SIGNAL']}
+                    ) AS graph
+                    RETURN graph.nodeCount AS nodeCount
+                    """,
+                    graph_name=graph_name,
+                    edges=list(graph.edges),
+                )
+                projection_record = await projected.single()
+                expected_nodes = len(graph.accounts) + len(graph.tokens)
+                if not projection_record or projection_record["nodeCount"] != expected_nodes:
+                    raise GraphResultInvalid("Incomplete exp3 graph projection")
+
+                result = await session.run(
+                    """
+                    CALL gds.louvain.stream($graph_name, {
+                        relationshipWeightProperty:'weight', concurrency:1
+                    }) YIELD nodeId, communityId
+                    RETURN gds.util.nodeProperty($graph_name,nodeId,'accountIndex') AS accountIndex,
+                           communityId
+                    """,
+                    graph_name=graph_name,
+                )
+                grouped: dict[int, set[str]] = {}
+                account_ids = {account.account_id for account in graph.accounts}
+                async for row in result:
+                    index = _coerce_index(row["accountIndex"])
+                    if 0 <= index < len(graph.accounts):
+                        grouped.setdefault(int(row["communityId"]), set()).add(
+                            graph.accounts[index].account_id,
+                        )
+                seen = set().union(*grouped.values()) if grouped else set()
+                if seen != account_ids:
+                    raise GraphResultInvalid("Incomplete exp3 Louvain result")
+                return [frozenset(members) for members in grouped.values()], algorithm_version
+            except Exception as exc:
+                failure = exc
+                raise
+            finally:
+                if projection_created:
+                    try:
+                        await (await session.run(
+                            "CALL gds.graph.drop($graph_name,false) YIELD graphName RETURN graphName",
+                            graph_name=graph_name,
+                        )).consume()
+                    except Exception:
+                        if failure is None:
+                            raise
+                        logger.error("Exp3 graph cleanup failed")
+
     async def analyze_multi_event_artifact(self, repository, job_id: str, manifest) -> str:
         """Run complete per-performance exp2 Louvain projections from SQLite pages.
 
@@ -240,7 +320,10 @@ class GraphService:
             raise GraphAnalysisUnavailable("GDS is unavailable") from None
         if not version_record or not version_record["version"]:
             raise GraphAnalysisUnavailable("GDS version is unavailable")
+        exp3_selected = manifest.score_version == SCORE_VERSION_EXP3
         algorithm = f"gds-{version_record['version']}"
+        if exp3_selected:
+            algorithm = f"{algorithm};{PROJECTION_VERSION_EXP3};{SCORE_VERSION_EXP3}"
         projected_total = await asyncio.to_thread(repository.prepare_projected_tokens, job_id)
         if projected_total > 5_000_000:
             raise GdsResourceExhausted("PROJECTED_EDGE_LIMIT_EXCEEDED")
@@ -256,14 +339,16 @@ class GraphService:
                 if not edge_count:
                     await asyncio.to_thread(repository.clear_communities, job_id, scope_id)
                     continue
-                if account_count < 2 or token_count < 1 or edge_count > 5_000_000:
+                if account_count < 2 or (token_count < 1 and not exp3_selected) or edge_count > 5_000_000:
                     raise GdsResourceExhausted("PERFORMANCE_GRAPH_LIMIT_EXCEEDED")
                 graph_name = f"td_mei_{uuid.uuid4().hex}"
                 projection_created = False
                 account_rows: list[dict] = []
                 edge_rows: list[dict] = []
+                e1_rows: list[dict] = []
                 inserted_accounts = 0
                 inserted_edges = 0
+                inserted_e1_edges = 0
                 failure = None
 
                 async def flush_accounts():
@@ -291,6 +376,21 @@ class GraphService:
                     inserted_edges += len(edge_rows)
                     edge_rows.clear()
 
+                async def flush_e1_edges():
+                    nonlocal inserted_e1_edges
+                    if not e1_rows:
+                        return
+                    await (await session.run("""
+                        UNWIND $rows AS row
+                        MATCH (left:TDMEIAccount {jobId:$job_id,scopeId:$scope_id,accountId:row.left_account})
+                        MATCH (right:TDMEIAccount {jobId:$job_id,scopeId:$scope_id,accountId:row.right_account})
+                        MERGE (left)-[r:TDMEI_E1 {jobId:$job_id,scopeId:$scope_id,
+                          leftAccount:row.left_account,rightAccount:row.right_account}]->(right)
+                        SET r.weight=row.weight
+                        """, job_id=job_id, scope_id=scope_id, rows=e1_rows)).consume()
+                    inserted_e1_edges += len(e1_rows)
+                    e1_rows.clear()
+
                 try:
                     offset = 0
                     while True:
@@ -312,27 +412,58 @@ class GraphService:
                         await flush_edges()
                         offset += len(page)
                     if inserted_edges != edge_count:
-                        raise GraphResultInvalid("Incomplete multi-event edge staging")
+                        if not exp3_selected:
+                            raise GraphResultInvalid("Incomplete multi-event edge staging")
+
+                    if exp3_selected:
+                        token_edge_count = await asyncio.to_thread(
+                            repository.graph_scope_token_edge_count, job_id, scope_id,
+                        )
+                        if inserted_edges != token_edge_count:
+                            raise GraphResultInvalid("Incomplete exp3 signal edge staging")
+                        offset = 0
+                        while True:
+                            page = await asyncio.to_thread(repository.e1_edge_page, job_id, scope_id, offset, 500)
+                            if not page:
+                                break
+                            e1_rows.extend(page)
+                            await flush_e1_edges()
+                            offset += len(page)
+                        if inserted_e1_edges != edge_count - token_edge_count:
+                            raise GraphResultInvalid("Incomplete exp3 E1 edge staging")
 
                     projection_created = True
-                    result = await session.run("""
-                        MATCH (a:TDMEIAccount {jobId:$job_id,scopeId:$scope_id})
-                              -[r:TDMEI_SIGNAL {jobId:$job_id,scopeId:$scope_id}]->
-                              (t:TDMEIToken {jobId:$job_id,scopeId:$scope_id})
-                        WITH gds.graph.project(
-                          $graph_name,a,t,
-                          {sourceNodeLabels:labels(a),targetNodeLabels:labels(t),
-                           sourceNodeProperties:{accountId:a.accountId},
-                           targetNodeProperties:{signal:t.signal,token:t.token},
-                           relationshipType:'SIGNAL',
-                           relationshipProperties:{weight:r.weight}},
-                          {undirectedRelationshipTypes:['SIGNAL']}
-                        ) AS graph
-                        RETURN graph.nodeCount AS nodeCount
-                        """, graph_name=graph_name, job_id=job_id, scope_id=scope_id)
+                    if exp3_selected:
+                        result = await session.run("""
+                            MATCH (source)-[r]->(target)
+                            WHERE source.jobId=$job_id AND source.scopeId=$scope_id
+                              AND target.jobId=$job_id AND target.scopeId=$scope_id
+                              AND type(r) IN ['TDMEI_SIGNAL','TDMEI_E1']
+                            WITH gds.graph.project(
+                              $graph_name,source,target,
+                              {sourceNodeLabels:labels(source),targetNodeLabels:labels(target),
+                               relationshipType:'SIGNAL',relationshipProperties:{weight:r.weight}},
+                              {undirectedRelationshipTypes:['SIGNAL']}
+                            ) AS graph
+                            RETURN graph.nodeCount AS nodeCount
+                            """, graph_name=graph_name, job_id=job_id, scope_id=scope_id)
+                    else:
+                        result = await session.run("""
+                            MATCH (a:TDMEIAccount {jobId:$job_id,scopeId:$scope_id})
+                                  -[r:TDMEI_SIGNAL {jobId:$job_id,scopeId:$scope_id}]->
+                                  (t:TDMEIToken {jobId:$job_id,scopeId:$scope_id})
+                            WITH gds.graph.project(
+                              $graph_name,a,t,
+                              {sourceNodeLabels:labels(a),targetNodeLabels:labels(t),
+                               relationshipType:'SIGNAL',
+                               relationshipProperties:{weight:r.weight}},
+                              {undirectedRelationshipTypes:['SIGNAL']}
+                            ) AS graph
+                            RETURN graph.nodeCount AS nodeCount
+                            """, graph_name=graph_name, job_id=job_id, scope_id=scope_id)
                     projection = await result.single()
                     if not projection or projection["nodeCount"] != account_count + token_count:
-                        raise GraphResultInvalid("Incomplete exp2 multi-event graph projection")
+                        raise GraphResultInvalid("Incomplete multi-event graph projection")
 
                     await asyncio.to_thread(repository.clear_communities, job_id, scope_id)
                     result = await session.run("""
@@ -353,7 +484,7 @@ class GraphService:
                     if buffered:
                         await asyncio.to_thread(repository.add_community_batch, job_id, scope_id, buffered)
                     if seen != account_count:
-                        raise GraphResultInvalid("Incomplete exp2 multi-event Louvain result")
+                        raise GraphResultInvalid("Incomplete multi-event Louvain result")
                 except MemoryError as exc:
                     failure = exc
                     raise GdsResourceExhausted("GDS_MEMORY_LIMIT_EXCEEDED") from exc

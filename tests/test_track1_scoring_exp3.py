@@ -290,7 +290,7 @@ def test_e2_resource_discovery_uses_actual_shared_values_and_active_scopes():
         items,
         {"a": {"account-a"}, "b": {"account-b"}},
         rows,
-        {},
+        {scope_a: 1, scope_b: 1},
     )
 
     assert shared == {("a", "b"): frozenset({"phone_hash", "address_hash"})}

@@ -97,3 +97,66 @@ python -m evaluation.track1 compare-exp3 score `
 `score`는 저장소 밖 동결 루트에서 회차 1과 2의 서로 다른 manifest 및 열 결과 파일 해시를 먼저 모두 확인한다. 둘 중 하나라도 없거나 검증에 실패하면 정답과 대응표를 열기 전에 종료한다. 검증이 끝난 뒤에만 정답과 대응표를 열고 회차별 JSON 및 Markdown 결과를 출력한다. 집단 매칭은 IoU 0.5 이상, 정답 집단 재현율 0.8 이상, 최대 cardinality 1대1 규칙을 사용한다. `groupPrecision@3/5/10`, 집단 재현율, 전체 HIGH 후보의 정상 집단 노출과 정상 계정 수, 고유 검토 계정 수, 매칭 집단당 조사 비용, 매칭된 집단별 최초 발견 순위와 누적 검토 계정 수를 출력한다. `exp2`, `+E1`, `+E1+E2`, `+E1+E2+E3` 비교를 같은 지표로 보고한다. 기존 후보 단위 precision@5는 H2 판정에 별도로 사용하고, precision@20도 집단 지표와 분리해 보존한다. H1은 필요한 역할 집단이 정답에 있을 때만 계산한다. H9는 두 모델의 정상 집단 HIGH 노출 차이로 판정하며, 두 모델의 집단 검출 차이는 정확 McNemar 대응표와 양측 p값을 함께 기록한다. 등록된 시나리오 입력이 없는 가설은 거짓 판정 대신 `NOT_ASSESSABLE`과 누락 조건을 보고한다. 미제공 대응은 무시하지 않고 가명 해시를 내부 미확정 계정으로 계산에 포함하며, 출력에는 계정 식별자를 내보내지 않는다.
 
 동결 및 채점 기능의 개발 검사는 저장소 밖 임시 폴더와 합성 계정만 사용한다. 평가용 파일을 개발 검사나 설계 조정에 쓰지 않는다.
+
+### 등록 시나리오 입력 계약
+
+채점 전용 정답 JSON은 기존 `accountRoles` 외에 선택적 `scenarioInputs` 객체를 둘 수 있다. `scenarioInputs`는 양쪽 회차의 다섯 모델 결과가 모두 동결되고 manifest와 결과 파일 해시가 확인된 뒤에만 읽는다. 가설 입력을 만들지 않았거나 필요한 역할, 가명 대응, 시나리오 결과가 실제로 없으면 해당 가설은 `NOT_ASSESSABLE`로 남긴다. 제공된 입력이 사전등록 조건과 다르면 조건을 바꾸거나 유사 시나리오로 대체하지 않고 입력 오류로 종료한다.
+
+```json
+{
+  "accountRoles": {
+    "eval-account-a": "SCALPER_G1",
+    "eval-account-b": "NORMAL_F1"
+  },
+  "scenarioInputs": {
+    "H3": {
+      "scenarioId": "day3-performance-b",
+      "performanceId": "performance-b",
+      "day": 3,
+      "performanceName": "B",
+      "roleSwap": ["P1", "P3"],
+      "newBrowserProfile": true
+    },
+    "H4": {
+      "scenarioId": "home-one-hour",
+      "accountIds": ["eval-account-b"],
+      "sameHomeIp": true,
+      "minutesAfterSaleOpen": 60,
+      "separateBookings": true
+    },
+    "H5": {
+      "network": "LTE",
+      "participants": [
+        {"participantId": "participant-a", "accountId": "eval-account-a", "ipTokenHash": "synthetic-token-hash-a"}
+      ]
+    },
+    "H6": {
+      "scenarioId": "shared-wifi",
+      "normalAccountIds": ["eval-account-b"],
+      "sharedWifi": true
+    },
+    "H7": {
+      "groups": [
+        {"accountIds": ["eval-account-a", "eval-account-b"], "concentratedScenarioId": "concentrated", "dispersedScenarioId": "dispersed"}
+      ]
+    },
+    "H8": {
+      "accountPairs": [
+        {"leftAccountId": "eval-account-a", "rightAccountId": "eval-account-b", "leftPerformanceId": "performance-a", "rightPerformanceId": "performance-b"}
+      ]
+    },
+    "H10": {
+      "scenarioId": "cancel-rebook",
+      "accountPairs": [{"cancelAccountId": "eval-account-a", "rebookAccountId": "eval-account-b"}]
+    },
+    "H11": {
+      "scenarioId": "ip-boundary",
+      "groups": [["eval-account-a", "eval-account-b"]]
+    }
+  }
+}
+```
+
+결과 파일은 `completedScenarioIds` 배열에 실제 실행을 완료한 시나리오 ID를 기록할 수 있다. 후보가 0개여도 완료된 빈 결과와 입력/실행 누락을 구분하는 데 사용한다. 시나리오별 후보에는 `scenarioId`를, 교차 공연 후보에는 `performanceIds`를 기록한다. H8의 직접 연결에는 후보 ID 쌍과 `signalType=RESOURCE_CONTINUITY`를 포함한 `candidateLinks`를 사용한다. H12에는 모든 원본 후보 ID를 정확히 한 번씩 포함하는 `candidateFamilies`를 내보낸다. 가족 점수는 구성 후보 점수의 최댓값이며 가족의 순위는 점수 내림차순, 가명 계정 집합 오름차순이다.
+
+각 회차의 `v2`, `exp2`, `exp3_e1`, `exp3_e1_e2`, `exp3` 결과는 같은 합성 입력과 범위에서 해당 기능 단계를 실제 실행해 개별 파일로 내보낸 뒤 `freeze`에 전달한다. 현재 `compare-exp3` CLI는 제품 분석을 실행하지 않고 제공된 결과 파일을 검증, 동결 및 채점한다. 평가용 자료를 합성 리허설 입력으로 바꾸거나 리허설 지표를 사전등록 판정으로 사용하지 않는다.

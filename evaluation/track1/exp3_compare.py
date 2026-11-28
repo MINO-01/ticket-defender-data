@@ -78,9 +78,47 @@ def _read_result(path: Path, expected_model: str, evaluation_id: str | None = No
             raise ValueError("candidate accounts must contain at least two non-empty string identifiers")
         if len(accounts) != len(set(accounts)):
             raise ValueError("candidate account identifiers must be unique within a candidate")
+        scenario_id = candidate.get("scenarioId")
+        if scenario_id is not None and (not isinstance(scenario_id, str) or not scenario_id.strip()):
+            raise ValueError("scenarioId must be a non-empty string when supplied")
+        performance_ids = candidate.get("performanceIds", [])
+        if not isinstance(performance_ids, list) or not all(isinstance(item, str) and item for item in performance_ids):
+            raise ValueError("performanceIds must contain non-empty identifiers")
         band = "HIGH" if score >= 0.40 else "MEDIUM" if score >= 0.20 else "LOW"
         if candidate.get("priorityBand") != band:
             raise ValueError("candidate priorityBand does not match the registered thresholds")
+    completed_scenarios = value.get("completedScenarioIds", [])
+    if (not isinstance(completed_scenarios, list)
+            or not all(isinstance(item, str) and item.strip() for item in completed_scenarios)
+            or len(completed_scenarios) != len(set(completed_scenarios))):
+        raise ValueError("completedScenarioIds must contain unique non-empty scenario identifiers")
+    if "completedScenarioIds" in value:
+        candidate_scenarios = {row["scenarioId"] for row in candidates if row.get("scenarioId") is not None}
+        if not candidate_scenarios.issubset(set(completed_scenarios)):
+            raise ValueError("every candidate scenarioId must be listed in completedScenarioIds")
+    candidate_ids = {candidate["candidateId"] for candidate in candidates}
+    links = value.get("candidateLinks", [])
+    if not isinstance(links, list):
+        raise ValueError("candidateLinks must be an array")
+    for link in links:
+        if (not isinstance(link, dict) or link.get("signalType") != "RESOURCE_CONTINUITY"
+                or link.get("sourceCandidateId") not in candidate_ids
+                or link.get("targetCandidateId") not in candidate_ids
+                or link.get("sourceCandidateId") == link.get("targetCandidateId")):
+            raise ValueError("candidateLinks must identify direct resource-continuity candidate pairs")
+    families = value.get("candidateFamilies")
+    if families is not None:
+        if not isinstance(families, list):
+            raise ValueError("candidateFamilies must be an array when supplied")
+        for family in families:
+            if (not isinstance(family, dict) or not isinstance(family.get("familyId"), str)
+                    or not isinstance(family.get("candidateIds"), list) or not family["candidateIds"]
+                    or not all(isinstance(item, str) and item in candidate_ids for item in family["candidateIds"])
+                    or len(family["candidateIds"]) != len(set(family["candidateIds"]))):
+                raise ValueError("candidateFamilies must reference unique frozen candidates")
+            score_value = family.get("familyScore")
+            if isinstance(score_value, bool) or not isinstance(score_value, (int, float)) or not math.isfinite(score_value) or not 0 <= score_value <= 1:
+                raise ValueError("candidate family scores must be finite and between zero and one")
     return raw, value
 
 
@@ -347,6 +385,276 @@ def _best_matching_rank(candidates: list[dict[str, Any]], truth_group: set[str],
     return None
 
 
+def _scenario_candidates(candidates: list[dict[str, Any]], scenario_id: str) -> list[dict[str, Any]]:
+    rows = [row for row in candidates if row.get("scenarioId") == scenario_id]
+    return sorted(rows, key=lambda row: (-float(row["score"]), tuple(row["accounts"])))
+
+
+def _scenario_result(run: dict[str, Any], candidates: list[dict[str, Any]], scenario_id: str) -> list[dict[str, Any]] | None:
+    """Return rows for a completed scenario, including an empty result, or None if absent."""
+    rows = _scenario_candidates(candidates, scenario_id)
+    completed = run.get("completedScenarioIds", [])
+    if rows or scenario_id in completed:
+        return rows
+    return None
+
+
+def _group_splits(candidates: list[dict[str, Any]], groups: list[list[str]]) -> tuple[int, int]:
+    split = 0
+    for group in groups:
+        if not any(set(group).issubset(set(candidate["accounts"])) for candidate in candidates):
+            split += 1
+    return split, len(groups)
+
+
+def _scenario_hypotheses(
+    *, truth: dict[str, Any], roles: dict[str, str], normal_groups: dict[str, set[str]],
+    ambiguous: set[str], account_map: dict[str, str], runs: dict[str, dict[str, Any]],
+    mapped: dict[str, list[dict[str, Any]]], metrics: dict[str, dict[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    inputs = truth.get("scenarioInputs", {})
+    if not isinstance(inputs, dict):
+        raise ValueError("scenarioInputs must be an object when supplied")
+    known = set(roles) - ambiguous
+    mapped_truth_accounts = set(account_map.values())
+    has_mapping = lambda accounts: set(accounts).issubset(mapped_truth_accounts)
+    named_scalpers = {name.removeprefix("SCALPER_"): group for name, group in _truth_roles(truth)[0].items()}
+    named_normals = {name.removeprefix("NORMAL_"): group for name, group in normal_groups.items()}
+    not_assessable = lambda reason: {"status": "NOT_ASSESSABLE", "reason": reason}
+    output: dict[str, dict[str, Any]] = {
+        "H3": not_assessable("registered day-three performance-B role-swap scenario inputs are absent"),
+        "H4": not_assessable("registered one-hour same-home-IP normal-account scenario inputs are absent"),
+        "H5": not_assessable("registered LTE participant IP-token assignments are absent"),
+        "H6": not_assessable("registered shared-Wi-Fi normal-account scenario inputs are absent"),
+        "H7": not_assessable("registered concentrated and dispersed resource scenario outputs are absent"),
+        "H8": not_assessable("registered cross-performance account-pair scenario inputs are absent"),
+        "H10": not_assessable("registered cancel and rebook account-pair scenario inputs are absent"),
+        "H11": not_assessable("registered IP-boundary account-group scenario inputs are absent"),
+        "H12": not_assessable("frozen exp3 candidate-family display rows are absent"),
+    }
+
+    h3 = inputs.get("H3")
+    if isinstance(h3, dict):
+        required = ("scenarioId", "performanceId", "day", "performanceName", "roleSwap", "newBrowserProfile")
+        if all(key in h3 for key in required):
+            if (not isinstance(h3["scenarioId"], str) or not h3["scenarioId"].strip()
+                    or not isinstance(h3["performanceId"], str) or not h3["performanceId"].strip()):
+                raise ValueError("H3 scenario and performance identifiers must be non-empty strings")
+            valid_groups = all(name in named_scalpers for name in ("G1", "G2", "G3")) and all(name in named_normals for name in ("F1", "F2"))
+            group_accounts = set().union(
+                *(named_scalpers[name] for name in ("G1", "G2", "G3") if name in named_scalpers),
+                *(named_normals[name] for name in ("F1", "F2") if name in named_normals),
+            ) if valid_groups else set()
+            metadata_matches = (h3["day"] == 3 and h3["performanceName"] == "B" and h3["roleSwap"] == ["P1", "P3"]
+                                and h3["newBrowserProfile"] is True)
+            if not metadata_matches:
+                raise ValueError("H3 inputs do not match the registered day-three performance-B role swap and new browser profile")
+            if valid_groups and has_mapping(group_accounts):
+                rows = _scenario_result(runs["exp2"], mapped["exp2"], h3["scenarioId"])
+                if rows is None:
+                    output["H3"] = not_assessable("completed day-three performance-B candidate results are missing")
+                else:
+                    rows = [row for row in rows if h3["performanceId"] in row.get("performanceIds", [])]
+                    ranks = [_best_matching_rank(rows, named_scalpers[name], known) for name in ("G1", "G2", "G3")]
+                    family_ranks = [_best_matching_rank(rows, named_normals[name], known) for name in ("F1", "F2")]
+                    supported = all(rank is not None for rank in ranks + family_ranks) and max((rank for rank in ranks if rank is not None), default=0) < min((rank for rank in family_ranks if rank is not None), default=0)
+                    output["H3"] = {"status": "SUPPORTED" if supported else "NOT_SUPPORTED", "scalperBestRanks": ranks, "familyBestRanks": family_ranks}
+            elif not valid_groups:
+                output["H3"] = not_assessable("registered G1-G3 or F1-F2 truth role groups are missing")
+            else:
+                output["H3"] = not_assessable("candidate-to-truth mappings for the registered role groups are missing")
+
+    h4 = inputs.get("H4")
+    if isinstance(h4, dict) and all(key in h4 for key in ("scenarioId", "accountIds", "sameHomeIp", "minutesAfterSaleOpen", "separateBookings")):
+        if not isinstance(h4["scenarioId"], str) or not h4["scenarioId"].strip():
+            raise ValueError("H4 scenarioId must be a non-empty string")
+        accounts = h4["accountIds"]
+        scenario_matches = (isinstance(accounts, list) and accounts and all(account in roles and roles[account].startswith("NORMAL_") for account in accounts)
+                            and h4["sameHomeIp"] is True and h4["minutesAfterSaleOpen"] == 60 and h4["separateBookings"] is True)
+        if not scenario_matches:
+            raise ValueError("H4 inputs do not match the registered one-hour same-home-IP separate-booking scenario")
+        if has_mapping(accounts):
+            rows = _scenario_result(runs["exp2"], mapped["exp2"], h4["scenarioId"])
+            if rows is not None:
+                # A normal account is connected if it appears in any candidate in the registered scenario.
+                selected = set(accounts).intersection(set().union(*(set(row["accounts"]) for row in rows)))
+                output["H4"] = {"status": "SUPPORTED" if not selected else "NOT_SUPPORTED", "selectedNormalAccountCount": len(selected)}
+            else:
+                output["H4"] = not_assessable("completed same-home-IP scenario result is missing")
+        else:
+            output["H4"] = not_assessable("candidate-to-truth mappings for the registered normal accounts are missing")
+
+    h5 = inputs.get("H5")
+    if isinstance(h5, dict) and "network" in h5:
+        if h5.get("network") != "LTE":
+            raise ValueError("H5 network must match the registered LTE scenario")
+        if "participants" in h5 and h5["participants"]:
+            participants = h5["participants"]
+            if not isinstance(participants, list):
+                raise ValueError("H5 participants must be an array")
+            participant_ids = [item.get("participantId") for item in participants if isinstance(item, dict)]
+            if (len(participant_ids) != len(participants) or len(participant_ids) != len(set(participant_ids))
+                    or not all(isinstance(item.get("participantId"), str) and item["participantId"]
+                               and isinstance(item.get("accountId"), str) and item["accountId"] in roles
+                               and isinstance(item.get("ipTokenHash"), str) and item["ipTokenHash"] for item in participants)):
+                raise ValueError("H5 participants must contain unique IDs, evaluation accounts and pseudonymous IP-token hashes")
+            if has_mapping(item["accountId"] for item in participants):
+                token_owners: dict[str, set[str]] = defaultdict(set)
+                for item in participants:
+                    token_owners[item["ipTokenHash"]].add(item["participantId"])
+                shared_token_count = sum(1 for owners in token_owners.values() if len(owners) > 1)
+                output["H5"] = {"status": "SUPPORTED" if shared_token_count == 0 else "NOT_SUPPORTED", "sharedTokenCount": shared_token_count}
+
+    h6 = inputs.get("H6")
+    if isinstance(h6, dict) and all(key in h6 for key in ("scenarioId", "normalAccountIds", "sharedWifi")):
+        if not isinstance(h6["scenarioId"], str) or not h6["scenarioId"].strip():
+            raise ValueError("H6 scenarioId must be a non-empty string")
+        accounts = h6["normalAccountIds"]
+        scenario_matches = (isinstance(accounts, list) and accounts and all(account in roles and roles[account].startswith("NORMAL_") for account in accounts)
+                            and h6["sharedWifi"] is True)
+        if not scenario_matches:
+            raise ValueError("H6 inputs do not match the registered shared-Wi-Fi normal-account scenario")
+        if has_mapping(accounts):
+            rows = _scenario_result(runs["exp2"], mapped["exp2"], h6["scenarioId"])
+            if rows is not None:
+                scalper_groups, _, _, _ = _truth_roles(truth)
+                scalpers = set().union(*scalper_groups.values()) if scalper_groups else set()
+                exposed = set(account for row in rows if set(row["accounts"]).intersection(scalpers) for account in row["accounts"] if account in accounts)
+                output["H6"] = {"status": "OBSERVED", "normalAccountsInScalperCandidates": len(exposed), "normalAccountsObserved": len(accounts)}
+            else:
+                output["H6"] = not_assessable("completed shared-Wi-Fi scenario result is missing")
+        else:
+            output["H6"] = not_assessable("candidate-to-truth mappings for the registered normal accounts are missing")
+
+    h7 = inputs.get("H7")
+    if isinstance(h7, dict) and isinstance(h7.get("groups"), list) and h7["groups"]:
+        rows_out = []
+        missing_group_results = False
+        for group in h7["groups"]:
+            if (not isinstance(group, dict) or not all(key in group for key in ("accountIds", "concentratedScenarioId", "dispersedScenarioId"))
+                    or not isinstance(group["accountIds"], list) or not group["accountIds"]
+                    or not all(isinstance(group[key], str) and group[key].strip() for key in ("concentratedScenarioId", "dispersedScenarioId"))
+                    or not all(account in roles for account in group["accountIds"])):
+                raise ValueError("H7 groups must identify evaluation accounts and both registered scenarios")
+            if not has_mapping(group["accountIds"]):
+                missing_group_results = True
+                continue
+            concentrated = _scenario_result(runs["exp2"], mapped["exp2"], group["concentratedScenarioId"])
+            dispersed = _scenario_result(runs["exp2"], mapped["exp2"], group["dispersedScenarioId"])
+            if concentrated is not None and dispersed is not None:
+                concentrated_rank = _best_matching_rank(concentrated, set(group["accountIds"]), known)
+                dispersed_rank = _best_matching_rank(dispersed, set(group["accountIds"]), known)
+                rows_out.append((concentrated_rank, dispersed_rank))
+            else:
+                missing_group_results = True
+        if rows_out and not missing_group_results:
+            comparable = [(before, after) for before, after in rows_out if before is not None and after is not None]
+            output["H7"] = {"status": "OBSERVED", "groupsObserved": len(rows_out), "comparableGroups": len(comparable),
+                            "rankDecreasedGroupCount": sum(after > before for before, after in comparable),
+                            "rankPairs": len(comparable)}
+        else:
+            output["H7"] = not_assessable("candidate mapping or results for every registered concentrated and dispersed scenario are missing")
+
+    h8 = inputs.get("H8")
+    if isinstance(h8, dict) and isinstance(h8.get("accountPairs"), list) and h8["accountPairs"]:
+        pairs = h8["accountPairs"]
+        if not all(isinstance(pair, dict) and all(isinstance(pair.get(key), str) and pair[key].strip()
+                                                  for key in ("leftAccountId", "rightAccountId", "leftPerformanceId", "rightPerformanceId"))
+                   and pair["leftAccountId"] in roles and pair["rightAccountId"] in roles
+                   and pair["leftPerformanceId"] != pair["rightPerformanceId"] for pair in pairs):
+            raise ValueError("H8 pairs must identify evaluation accounts on distinct performances")
+        if not has_mapping(account for pair in pairs for account in (pair["leftAccountId"], pair["rightAccountId"])):
+            output["H8"] = not_assessable("candidate-to-truth mappings for the registered account pairs are missing")
+        else:
+            rates = {}
+            for model in ("exp2", "exp3"):
+                rows = mapped[model]
+                linked = set()
+                for link in runs[model].get("candidateLinks", []):
+                    linked.add((link["sourceCandidateId"], link["targetCandidateId"]))
+                    linked.add((link["targetCandidateId"], link["sourceCandidateId"]))
+                connected_count = 0
+                for pair in pairs:
+                    left_id, right_id = pair["leftAccountId"], pair["rightAccountId"]
+                    left_perf, right_perf = pair["leftPerformanceId"], pair["rightPerformanceId"]
+                    connected = any(left_id in row["accounts"] and right_id in row["accounts"]
+                                    and {left_perf, right_perf}.issubset(set(row.get("performanceIds", []))) for row in rows)
+                    if not connected:
+                        left_rows = [row for row in rows if left_id in row["accounts"] and left_perf in row.get("performanceIds", [])]
+                        right_rows = [row for row in rows if right_id in row["accounts"] and right_perf in row.get("performanceIds", [])]
+                        connected = any((left["candidateId"], right["candidateId"]) in linked for left in left_rows for right in right_rows)
+                    connected_count += int(connected)
+                rates[model] = connected_count / len(pairs)
+            output["H8"] = {"status": "SUPPORTED" if rates["exp3"] > rates["exp2"] else "NOT_SUPPORTED",
+                            "exp2ConnectionRate": rates["exp2"], "exp3ConnectionRate": rates["exp3"], "pairCount": len(pairs)}
+
+    h10 = inputs.get("H10")
+    if isinstance(h10, dict) and all(key in h10 for key in ("scenarioId", "accountPairs")):
+        pairs = h10["accountPairs"]
+        if (not isinstance(h10["scenarioId"], str) or not h10["scenarioId"].strip() or not isinstance(pairs, list) or not pairs
+                or not all(isinstance(pair, dict) and isinstance(pair.get("cancelAccountId"), str) and isinstance(pair.get("rebookAccountId"), str)
+                           and pair["cancelAccountId"] in roles and pair["rebookAccountId"] in roles for pair in pairs)):
+            raise ValueError("H10 pairs must contain registered cancel and rebook evaluation accounts")
+        rows = _scenario_result(runs["exp3"], mapped["exp3"], h10["scenarioId"])
+        if not has_mapping(account for pair in pairs for account in (pair["cancelAccountId"], pair["rebookAccountId"])):
+            output["H10"] = not_assessable("candidate-to-truth mappings for the registered rebooking pairs are missing")
+        elif rows is not None:
+            joined = sum(any(pair["cancelAccountId"] in row["accounts"] and pair["rebookAccountId"] in row["accounts"] for row in rows) for pair in pairs)
+            output["H10"] = {"status": "SUPPORTED" if joined == len(pairs) else "NOT_SUPPORTED", "joinedPairCount": joined, "pairCount": len(pairs)}
+        else:
+            output["H10"] = not_assessable("completed rebooking scenario results are missing")
+
+    h11 = inputs.get("H11")
+    if isinstance(h11, dict) and all(key in h11 for key in ("scenarioId", "groups")):
+        groups = h11["groups"]
+        if (not isinstance(h11["scenarioId"], str) or not h11["scenarioId"].strip() or not isinstance(groups, list) or not groups
+                or not all(isinstance(group, list) and len(group) >= 2 and all(account in roles for account in group) for group in groups)):
+            raise ValueError("H11 groups must contain at least two registered evaluation accounts")
+        rates = {}
+        if has_mapping(account for group in groups for account in group):
+            for model in ("exp2", "exp3"):
+                rows = _scenario_result(runs[model], mapped[model], h11["scenarioId"])
+                if rows is not None:
+                    split, count = _group_splits(rows, groups)
+                    rates[model] = split / count
+        if not has_mapping(account for group in groups for account in group):
+            output["H11"] = not_assessable("candidate-to-truth mappings for the registered IP-boundary groups are missing")
+        elif len(rates) == 2:
+            output["H11"] = {"status": "SUPPORTED" if rates["exp3"] < rates["exp2"] else "NOT_SUPPORTED",
+                            "exp2SplitRate": rates["exp2"], "exp3SplitRate": rates["exp3"], "groupCount": len(groups)}
+        else:
+            output["H11"] = not_assessable("registered IP-boundary scenario results are missing for exp2 or exp3")
+
+    families = runs["exp3"].get("candidateFamilies")
+    if families is not None:
+        candidates = mapped["exp3"]
+        by_id = {row["candidateId"]: row for row in candidates}
+        seen: list[str] = []
+        family_data = []
+        valid = True
+        for family in families:
+            member_ids = family["candidateIds"]
+            seen.extend(member_ids)
+            members = [by_id[candidate_id] for candidate_id in member_ids]
+            member_sets = [set(row["accounts"]) for row in members]
+            nested = all(left < right or right < left for index, left in enumerate(member_sets) for right in member_sets[index + 1:])
+            expected_score = max(float(row["score"]) for row in members)
+            valid = valid and nested and math.isclose(float(family["familyScore"]), expected_score, rel_tol=0, abs_tol=1e-9)
+            family_data.append((expected_score, tuple(sorted(set().union(*member_sets))), family["familyId"]))
+        if not candidates and not families:
+            output["H12"] = {"status": "NOT_SUPPORTED", "candidateRowsBefore": 0,
+                             "familyRowsAfter": 0, "familyGroupingChecksPass": False}
+        elif sorted(seen) == sorted(by_id) and len(seen) == len(set(seen)) and candidates:
+            actual_order = [item["familyId"] for item in families]
+            expected_order = [family_id for _score, _accounts, family_id in sorted(family_data, key=lambda item: (-item[0], item[1]))]
+            valid = valid and actual_order == expected_order and len(families) < len(candidates)
+            output["H12"] = {"status": "SUPPORTED" if valid else "NOT_SUPPORTED", "candidateRowsBefore": len(candidates),
+                             "familyRowsAfter": len(families), "familyGroupingChecksPass": valid}
+        else:
+            raise ValueError("H12 candidate families must partition every frozen candidate exactly once")
+    return output
+
+
 def score_exp3(*, freeze_dir: Path, truth_path: Path, account_map_path: Path, output_dir: Path) -> Path:
     """Verify both frozen evaluation rounds before opening truth or correspondence inputs."""
     _assert_outside_repository(output_dir, _repository_root())
@@ -383,28 +691,17 @@ def score_exp3(*, freeze_dir: Path, truth_path: Path, account_map_path: Path, ou
     evaluation_results: dict[str, Any] = {}
     for evaluation_round in (1, 2):
         manifest, runs = frozen[evaluation_round]
-        metrics: dict[str, Any] = {}
-        for model, run in runs.items():
-            candidates = _mapped_candidates(run["candidates"], account_map)
-            metrics[model] = _metrics(candidates, roles, normal_groups, ambiguous)
+        mapped = {model: _mapped_candidates(run["candidates"], account_map) for model, run in runs.items()}
+        metrics = {model: _metrics(mapped[model], roles, normal_groups, ambiguous) for model in runs}
         hypotheses = {
             "H1": {"status": "NOT_ASSESSABLE", "reason": "registered G1-G3 and F1-F2 role groups are not all present"},
             "H2": {"status": "NOT_ASSESSABLE", "reason": "precision@5 cannot be calculated from the frozen candidates"},
-            "H3": {"status": "NOT_ASSESSABLE", "reason": "registered day, performance, role-swap and browser-profile metadata is absent"},
-            "H4": {"status": "NOT_ASSESSABLE", "reason": "registered same-IP family scenario labels are absent"},
-            "H5": {"status": "NOT_ASSESSABLE", "reason": "registered LTE-only scenario labels are absent"},
-            "H6": {"status": "NOT_ASSESSABLE", "reason": "registered shared-Wi-Fi scenario labels are absent"},
-            "H7": {"status": "NOT_ASSESSABLE", "reason": "registered resource-dispersion scenario labels are absent"},
-            "H8": {"status": "NOT_ASSESSABLE", "reason": "cross-performance account-swap scenario inputs are absent"},
             "H9": {"status": "NOT_ASSESSABLE", "reason": "normal-group membership is unavailable"},
-            "H10": {"status": "NOT_ASSESSABLE", "reason": "registered rebooking scenario pairs are absent"},
-            "H11": {"status": "NOT_ASSESSABLE", "reason": "registered IP-boundary group labels are absent"},
-            "H12": {"status": "NOT_ASSESSABLE", "reason": "pre/post family display result rows are absent"},
         }
         named_scalpers = {name: group for group in scalper_groups for name in (group.removeprefix("SCALPER_"),)}
         named_normals = {name: group for group in normal_groups for name in (group.removeprefix("NORMAL_"),)}
         if all(name in named_scalpers for name in ("G1", "G2", "G3")) and all(name in named_normals for name in ("F1", "F2")):
-            exp2_candidates = _mapped_candidates(runs["exp2"]["candidates"], account_map)
+            exp2_candidates = mapped["exp2"]
             known_accounts = set(roles) - ambiguous
             scalper_ranks = [_best_matching_rank(exp2_candidates, scalper_groups[named_scalpers[name]], known_accounts) for name in ("G1", "G2", "G3")]
             family_ranks = [_best_matching_rank(exp2_candidates, normal_groups[named_normals[name]], known_accounts) for name in ("F1", "F2")]
@@ -413,17 +710,21 @@ def score_exp3(*, freeze_dir: Path, truth_path: Path, account_map_path: Path, ou
                 hypotheses["H1"] = {"status": "SUPPORTED" if supported else "NOT_SUPPORTED", "scalperBestRanks": scalper_ranks, "familyBestRanks": family_ranks}
             else:
                 hypotheses["H1"] = {"status": "NOT_ASSESSABLE", "reason": "one or more registered groups did not have a candidate meeting the registered match thresholds"}
-        h2_exp2 = _legacy_candidate_precision_at5(_mapped_candidates(runs["exp2"]["candidates"], account_map), roles, ambiguous)
-        h2_v2 = _legacy_candidate_precision_at5(_mapped_candidates(runs["v2"]["candidates"], account_map), roles, ambiguous)
+        h2_exp2 = _legacy_candidate_precision_at5(mapped["exp2"], roles, ambiguous)
+        h2_v2 = _legacy_candidate_precision_at5(mapped["v2"], roles, ambiguous)
         hypotheses["H2"] = {"status": "SUPPORTED" if h2_exp2 is not None and h2_v2 is not None and h2_exp2 > h2_v2 else "NOT_SUPPORTED" if h2_exp2 is not None and h2_v2 is not None else "NOT_ASSESSABLE", "exp2PrecisionAt5": h2_exp2, "v2PrecisionAt5": h2_v2}
         if metrics["exp2"]["normalHighExposureGroupCount"] is not None and metrics["exp3"]["normalHighExposureGroupCount"] is not None:
             delta = metrics["exp3"]["normalHighExposureGroupCount"] - metrics["exp2"]["normalHighExposureGroupCount"]
             hypotheses["H9"] = {"status": "SUPPORTED" if delta <= 1 else "NOT_SUPPORTED", "normalHighGroupDelta": delta, "limit": 1}
+        hypotheses.update(_scenario_hypotheses(
+            truth=truth_payload, roles=roles, normal_groups=normal_groups, ambiguous=ambiguous,
+            account_map=account_map, runs=runs, mapped=mapped, metrics=metrics,
+        ))
         exp2_detected = {group_id for _, group_id in _matching_pairs(
-            [set(row["accounts"]) & (set(roles) - ambiguous) for row in _mapped_candidates(runs["exp2"]["candidates"], account_map)], scalper_groups,
+            [set(row["accounts"]) & (set(roles) - ambiguous) for row in mapped["exp2"]], scalper_groups,
         )}
         exp3_detected = {group_id for _, group_id in _matching_pairs(
-            [set(row["accounts"]) & (set(roles) - ambiguous) for row in _mapped_candidates(runs["exp3"]["candidates"], account_map)], scalper_groups,
+            [set(row["accounts"]) & (set(roles) - ambiguous) for row in mapped["exp3"]], scalper_groups,
         )}
         exp2_only = len(exp2_detected - exp3_detected)
         exp3_only = len(exp3_detected - exp2_detected)

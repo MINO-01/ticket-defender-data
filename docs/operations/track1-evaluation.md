@@ -68,7 +68,7 @@ python -m evaluation.track1 ieee --data-dir D:\ticket-defender-private-data\ieee
 
 ## exp2 및 exp3 동결과 채점
 
-평가 결과 입력은 저장소 밖의 `td-exp3-evaluation-result-v1` JSON이다. 세 파일의 `evaluationId`, `inputSha256`, `scopeSha256`가 같아야 하며 각 모델 결과는 `analysisStatus=COMPLETED`, score/projection version, 제품 커밋, `algorithmStatus`, 점수, 등급 및 가명 계정 목록을 포함한다. 계정 참조는 원래 ID나 티켓 참조번호가 아닌 평가용 가명 식별자여야 한다. 중복 후보 ID, 후보 내 중복 계정, 잘못된 등급과 실행 버전은 거부한다.
+평가 결과 입력은 저장소 밖의 `td-exp3-evaluation-result-v1` JSON이다. 한 회차의 다섯 파일은 `evaluationId`, `inputSha256`, `scopeSha256`가 같아야 하며 모델은 `v2`, `exp2`, `exp3_e1`, `exp3_e1_e2`, `exp3`다. 각 모델 결과는 `analysisStatus=COMPLETED`, score/projection version, 제품 커밋, `algorithmStatus`, 점수, 등급 및 가명 계정 목록을 포함한다. 계정 참조는 원래 ID나 티켓 참조번호가 아닌 평가용 가명 식별자여야 한다. 중복 후보 ID, 후보 내 중복 계정, 잘못된 등급과 실행 버전은 거부한다.
 
 ```powershell
 python -m evaluation.track1 compare-exp3 freeze `
@@ -76,6 +76,8 @@ python -m evaluation.track1 compare-exp3 freeze `
   --round 1 `
   --v2 D:\ticket-defender-private-results\v2.json `
   --exp2 D:\ticket-defender-private-results\exp2.json `
+  --exp3-e1 D:\ticket-defender-private-results\exp3-e1.json `
+  --exp3-e1-e2 D:\ticket-defender-private-results\exp3-e1-e2.json `
   --exp3 D:\ticket-defender-private-results\exp3.json `
   --output-dir D:\ticket-defender-private-results\frozen
 ```
@@ -92,6 +94,6 @@ python -m evaluation.track1 compare-exp3 score `
   --output-dir D:\ticket-defender-private-results\scored
 ```
 
-`score`는 저장소 밖 동결 루트에서 회차 1과 2의 서로 다른 manifest 및 여섯 결과 파일 해시를 먼저 모두 확인한다. 둘 중 하나라도 없거나 검증에 실패하면 정답과 대응표를 열기 전에 종료한다. 검증이 끝난 뒤에만 정답과 대응표를 열고 회차별 JSON 결과를 출력한다. 집단 매칭은 IoU 0.5 이상, 정답 집단 재현율 0.8 이상, 최대 cardinality 1대1 규칙을 사용한다. `groupPrecision@3/5/10`, 집단 재현율, 전체 HIGH 후보의 정상 집단 노출과 정상 계정 수, 고유 검토 계정 수, 매칭 집단당 조사 비용, 매칭된 집단별 최초 발견 순위와 누적 검토 계정 수를 출력한다. 기존 후보 단위 precision@5는 H2 판정에 별도로 사용하고, precision@20도 집단 지표와 분리해 보존한다. H1은 필요한 역할 집단이 정답에 있을 때만 계산한다. H9는 두 모델의 정상 집단 HIGH 노출 차이로 판정하며, 두 모델의 집단 검출 차이는 정확 McNemar 대응표와 양측 p값을 함께 기록한다. 등록된 시나리오 입력이 없는 가설은 거짓 판정 대신 `NOT_ASSESSABLE`과 누락 조건을 보고한다. 미제공 대응은 무시하지 않고 가명 해시를 내부 미확정 계정으로 계산에 포함하며, 출력에는 계정 식별자를 내보내지 않는다.
+`score`는 저장소 밖 동결 루트에서 회차 1과 2의 서로 다른 manifest 및 열 결과 파일 해시를 먼저 모두 확인한다. 둘 중 하나라도 없거나 검증에 실패하면 정답과 대응표를 열기 전에 종료한다. 검증이 끝난 뒤에만 정답과 대응표를 열고 회차별 JSON 및 Markdown 결과를 출력한다. 집단 매칭은 IoU 0.5 이상, 정답 집단 재현율 0.8 이상, 최대 cardinality 1대1 규칙을 사용한다. `groupPrecision@3/5/10`, 집단 재현율, 전체 HIGH 후보의 정상 집단 노출과 정상 계정 수, 고유 검토 계정 수, 매칭 집단당 조사 비용, 매칭된 집단별 최초 발견 순위와 누적 검토 계정 수를 출력한다. `exp2`, `+E1`, `+E1+E2`, `+E1+E2+E3` 비교를 같은 지표로 보고한다. 기존 후보 단위 precision@5는 H2 판정에 별도로 사용하고, precision@20도 집단 지표와 분리해 보존한다. H1은 필요한 역할 집단이 정답에 있을 때만 계산한다. H9는 두 모델의 정상 집단 HIGH 노출 차이로 판정하며, 두 모델의 집단 검출 차이는 정확 McNemar 대응표와 양측 p값을 함께 기록한다. 등록된 시나리오 입력이 없는 가설은 거짓 판정 대신 `NOT_ASSESSABLE`과 누락 조건을 보고한다. 미제공 대응은 무시하지 않고 가명 해시를 내부 미확정 계정으로 계산에 포함하며, 출력에는 계정 식별자를 내보내지 않는다.
 
 동결 및 채점 기능의 개발 검사는 저장소 밖 임시 폴더와 합성 계정만 사용한다. 평가용 파일을 개발 검사나 설계 조정에 쓰지 않는다.

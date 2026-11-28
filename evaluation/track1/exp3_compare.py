@@ -20,6 +20,8 @@ FREEZE_SCHEMA = "td-exp3-freeze-v1"
 MODELS = {
     "v2": ("score-v2-exp1", "projection-v2.1-account-relative-hub"),
     "exp2": ("score-v2-exp2-multi-performance-recurrence", "projection-v2.2-exp2-ipwindow-softhub"),
+    "exp3_e1": ("score-v3-exp3-continuity", "projection-v3-exp3-continuity-ipwindow-2offset"),
+    "exp3_e1_e2": ("score-v3-exp3-continuity", "projection-v3-exp3-continuity-ipwindow-2offset"),
     "exp3": ("score-v3-exp3-continuity", "projection-v3-exp3-continuity-ipwindow-2offset"),
 }
 SHA256 = re.compile(r"^[0-9a-f]{64}$")
@@ -83,15 +85,19 @@ def _read_result(path: Path, expected_model: str, evaluation_id: str | None = No
 
 
 def freeze_exp3(
-    *, evaluation_id: str, evaluation_round: int, v2_path: Path, exp2_path: Path, exp3_path: Path, output_dir: Path,
+    *, evaluation_id: str, evaluation_round: int, v2_path: Path, exp2_path: Path,
+    exp3_e1_path: Path, exp3_e1_e2_path: Path, exp3_path: Path, output_dir: Path,
 ) -> Path:
-    """Copy three completed model outputs and seal their hashes without opening truth or mappings."""
+    """Copy all registered model and feature-step outputs without opening truth or mappings."""
     if evaluation_round not in (1, 2):
         raise ValueError("evaluation_round must be 1 or 2")
     parsed_id = str(uuid.UUID(evaluation_id))
     _assert_outside_repository(output_dir, _repository_root())
     loaded: dict[str, tuple[bytes, dict[str, Any]]] = {}
-    for model, path in (("v2", v2_path), ("exp2", exp2_path), ("exp3", exp3_path)):
+    for model, path in (
+        ("v2", v2_path), ("exp2", exp2_path), ("exp3_e1", exp3_e1_path),
+        ("exp3_e1_e2", exp3_e1_e2_path), ("exp3", exp3_path),
+    ):
         loaded[model] = _read_result(path, model, parsed_id)
     metadata = {(item[1]["inputSha256"], item[1]["scopeSha256"]) for item in loaded.values()}
     if len(metadata) != 1:
@@ -151,7 +157,7 @@ def _verify_freeze(freeze_dir: Path) -> tuple[dict[str, Any], dict[str, dict[str
     outputs: dict[str, dict[str, Any]] = {}
     models = manifest.get("models")
     if not isinstance(models, dict) or set(models) != set(MODELS):
-        raise ValueError("freeze must contain exactly v2, exp2 and exp3")
+        raise ValueError("freeze must contain v2, exp2, exp3_e1, exp3_e1_e2 and exp3")
     for model, expected_version in MODELS.items():
         entry = models[model]
         if not isinstance(entry, dict) or entry.get("file") != f"{model}.json":
@@ -423,12 +429,27 @@ def score_exp3(*, freeze_dir: Path, truth_path: Path, account_map_path: Path, ou
         exp3_only = len(exp3_detected - exp2_detected)
         all_candidates = [candidate for run in runs.values() for candidate in run["candidates"]]
         round_unmapped = {account for candidate in all_candidates for account in candidate["accounts"] if account not in account_map}
+        feature_steps = []
+        for step, model in (("exp2", "exp2"), ("+E1", "exp3_e1"), ("+E1+E2", "exp3_e1_e2"), ("+E1+E2+E3", "exp3")):
+            values = metrics[model]
+            feature_steps.append({
+                "step": step,
+                "model": model,
+                "groupPrecisionAt3": values["groupPrecisionAt3"],
+                "groupPrecisionAt5": values["groupPrecisionAt5"],
+                "groupPrecisionAt10": values["groupPrecisionAt10"],
+                "groupRecallAt5": values["groupRecallAt5"],
+                "normalHighExposureGroupCount": values["normalHighExposureGroupCount"],
+                "uniqueReviewAccountsAt5": values["uniqueReviewAccountsAt5"],
+                "investigationCostAccountsPerMatchedGroupAt5": values["investigationCostAccountsPerMatchedGroupAt5"],
+            })
         evaluation_results[str(evaluation_round)] = {
             "evaluationId": manifest["evaluationId"],
             "freezeManifestSha256": manifest["manifestSha256"],
             "inputSha256": manifest["inputSha256"],
             "scopeSha256": manifest["scopeSha256"],
             "results": metrics,
+            "featureAdditionComparison": {"status": "COMPUTED", "steps": feature_steps},
             "algorithmStatus": {model: run["algorithmStatus"] for model, run in runs.items()},
             "productCommit": {model: run["productCommit"] for model, run in runs.items()},
             "hypotheses": hypotheses,
@@ -450,10 +471,42 @@ def score_exp3(*, freeze_dir: Path, truth_path: Path, account_map_path: Path, ou
     }
     output_dir.mkdir(parents=True, exist_ok=True)
     target = output_dir / f"score-{evaluation_results['1']['evaluationId']}-{evaluation_results['2']['evaluationId']}.json"
+    report_target = target.with_suffix(".md")
+    if target.exists() or report_target.exists():
+        raise FileExistsError("evaluation score output already exists")
     with target.open("x", encoding="utf-8") as stream:
         json.dump(output, stream, ensure_ascii=False, sort_keys=True, indent=2)
         stream.write("\n")
+    with report_target.open("x", encoding="utf-8") as stream:
+        stream.write(_markdown_report(output))
     return target
+
+
+def _markdown_report(output: dict[str, Any]) -> str:
+    lines = ["# exp2 및 exp3 평가 요약", "", "동결된 두 평가 회차를 각각 채점했습니다. 원본 계정 식별자는 보고서에 포함하지 않습니다.", ""]
+    for round_number in ("1", "2"):
+        result = output["evaluations"][round_number]
+        lines.extend([f"## 평가 회차 {round_number}", "", "### 기능 단계 비교", "",
+                      "| 단계 | Group Precision@5 | Group Recall@5 | 정상 집단 HIGH 수 | 고유 검토 계정 수 | 매칭 집단당 조사 계정 수 |",
+                      "| --- | ---: | ---: | ---: | ---: | ---: |"])
+        for item in result["featureAdditionComparison"]["steps"]:
+            lines.append("| {step} | {precision} | {recall} | {normal} | {reviewed} | {cost} |".format(
+                step=item["step"], precision=_display_metric(item["groupPrecisionAt5"]),
+                recall=_display_metric(item["groupRecallAt5"]),
+                normal=_display_metric(item["normalHighExposureGroupCount"]),
+                reviewed=_display_metric(item["uniqueReviewAccountsAt5"]),
+                cost=_display_metric(item["investigationCostAccountsPerMatchedGroupAt5"]),
+            ))
+        lines.extend(["", "### 가설 판정", "", "| 가설 | 상태 |", "| --- | --- |"])
+        for hypothesis, value in result["hypotheses"].items():
+            lines.append(f"| {hypothesis} | {value['status']} |")
+        lines.append("")
+    lines.extend(["## 해석 한계", "", "등록된 시나리오 입력이 없는 가설은 NOT_ASSESSABLE로 남겼습니다. 이 보고서는 전달받은 결과를 요약하며 실제 GDS 실행을 주장하지 않습니다.", ""])
+    return "\n".join(lines)
+
+
+def _display_metric(value: Any) -> str:
+    return "N/A" if value is None else str(value)
 
 
 def _legacy_candidate_precision_at5(candidates: list[dict[str, Any]], roles: dict[str, str], ambiguous: set[str]) -> float | None:

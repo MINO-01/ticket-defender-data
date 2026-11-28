@@ -113,7 +113,8 @@ def run_exp2_compare(args: argparse.Namespace) -> dict[str, Path]:
 def run_exp3_freeze(args: argparse.Namespace) -> dict[str, Path]:
     return {"freeze": freeze_exp3(
         evaluation_id=args.evaluation_id, evaluation_round=args.evaluation_round,
-        v2_path=args.v2, exp2_path=args.exp2, exp3_path=args.exp3,
+        v2_path=args.v2, exp2_path=args.exp2, exp3_e1_path=args.exp3_e1,
+        exp3_e1_e2_path=args.exp3_e1_e2, exp3_path=args.exp3,
         output_dir=args.output_dir,
     )}
 
@@ -154,11 +155,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     compare_exp3_parser = subparsers.add_parser("compare-exp3", help="Freeze model outputs, then score the sealed evaluation")
     exp3_steps = compare_exp3_parser.add_subparsers(dest="exp3_step", required=True)
-    freeze = exp3_steps.add_parser("freeze", help="Freeze completed v2, exp2 and exp3 outputs without opening truth")
-    freeze.add_argument("--evaluation-id", required=True, help="UUID shared by the three completed model results")
+    freeze = exp3_steps.add_parser("freeze", help="Freeze v2, exp2 and exp3 feature-step outputs without opening truth")
+    freeze.add_argument("--evaluation-id", required=True, help="UUID shared by the five completed model and feature-step results")
     freeze.add_argument("--round", dest="evaluation_round", type=int, choices=(1, 2), required=True, help="Pre-registered evaluation round")
     freeze.add_argument("--v2", type=Path, required=True, help="External v2 result JSON")
     freeze.add_argument("--exp2", type=Path, required=True, help="External exp2 result JSON")
+    freeze.add_argument("--exp3-e1", type=Path, required=True, help="External exp3 result with E1 enabled")
+    freeze.add_argument("--exp3-e1-e2", type=Path, required=True, help="External exp3 result with E1 and E2 enabled")
     freeze.add_argument("--exp3", type=Path, required=True, help="External exp3 result JSON")
     freeze.add_argument("--output-dir", type=Path, required=True, help="External freeze directory")
     freeze.set_defaults(handler=run_exp3_freeze)

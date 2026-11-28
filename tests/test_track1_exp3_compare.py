@@ -40,6 +40,8 @@ class Exp3FreezeScoreTests(unittest.TestCase):
         models = {
             "v2": ("score-v2-exp1", "projection-v2.1-account-relative-hub"),
             "exp2": ("score-v2-exp2-multi-performance-recurrence", "projection-v2.2-exp2-ipwindow-softhub"),
+            "exp3_e1": ("score-v3-exp3-continuity", "projection-v3-exp3-continuity-ipwindow-2offset"),
+            "exp3_e1_e2": ("score-v3-exp3-continuity", "projection-v3-exp3-continuity-ipwindow-2offset"),
             "exp3": ("score-v3-exp3-continuity", "projection-v3-exp3-continuity-ipwindow-2offset"),
         }
         rows = [candidate("scalper", 0.60, ["alias-a", "alias-b"]), candidate("normal", 0.41, ["alias-n1", "alias-n2"])]
@@ -51,6 +53,8 @@ class Exp3FreezeScoreTests(unittest.TestCase):
             self.freeze = freeze_exp3(
                 evaluation_id=evaluation_id, evaluation_round=evaluation_round,
                 v2_path=self.inputs[evaluation_round]["v2"], exp2_path=self.inputs[evaluation_round]["exp2"],
+                exp3_e1_path=self.inputs[evaluation_round]["exp3_e1"],
+                exp3_e1_e2_path=self.inputs[evaluation_round]["exp3_e1_e2"],
                 exp3_path=self.inputs[evaluation_round]["exp3"], output_dir=self.root / "frozen",
             )
 
@@ -62,11 +66,13 @@ class Exp3FreezeScoreTests(unittest.TestCase):
         self.assertEqual(manifest["truthAccess"], "NOT_READ")
         self.assertEqual(manifest["mappingAccess"], "NOT_READ")
         self.assertEqual(manifest["evaluationRound"], 2)
-        self.assertEqual(set(manifest["models"]), {"v2", "exp2", "exp3"})
+        self.assertEqual(set(manifest["models"]), {"v2", "exp2", "exp3_e1", "exp3_e1_e2", "exp3"})
         with self.assertRaises(FileExistsError):
             freeze_exp3(
                 evaluation_id=EVALUATION_ID, evaluation_round=1,
                 v2_path=self.inputs[1]["v2"], exp2_path=self.inputs[1]["exp2"],
+                exp3_e1_path=self.inputs[1]["exp3_e1"],
+                exp3_e1_e2_path=self.inputs[1]["exp3_e1_e2"],
                 exp3_path=self.inputs[1]["exp3"], output_dir=self.root / "frozen",
             )
 
@@ -75,11 +81,19 @@ class Exp3FreezeScoreTests(unittest.TestCase):
         freeze_exp3(
             evaluation_id=EVALUATION_ID, evaluation_round=1,
             v2_path=self.inputs[1]["v2"], exp2_path=self.inputs[1]["exp2"],
+            exp3_e1_path=self.inputs[1]["exp3_e1"],
+            exp3_e1_e2_path=self.inputs[1]["exp3_e1_e2"],
             exp3_path=self.inputs[1]["exp3"], output_dir=one_round,
         )
         with self.assertRaisesRegex(ValueError, "both evaluation rounds"):
             score_exp3(freeze_dir=one_round, truth_path=self.root / "does-not-exist.json",
                        account_map_path=self.root / "also-missing.json", output_dir=self.root / "scores")
+
+    def test_score_rejects_repository_output_path(self):
+        repository = Path(__file__).resolve().parents[1]
+        with self.assertRaisesRegex(ValueError, "outside the Git repository"):
+            score_exp3(freeze_dir=self.root / "frozen", truth_path=self.root / "not-read.json",
+                       account_map_path=self.root / "not-read-map.json", output_dir=repository)
 
     def test_score_checks_frozen_hash_then_computes_registered_group_metrics(self):
         truth = self.root / "truth.json"
@@ -103,8 +117,12 @@ class Exp3FreezeScoreTests(unittest.TestCase):
         self.assertEqual(round_one["results"]["exp3"]["matchedGroupDiscoveryCostAt5"][0]["uniqueAccountsReviewed"], 2)
         self.assertEqual(round_one["hypotheses"]["H9"]["status"], "SUPPORTED")
         self.assertEqual(round_one["pairedGroupDetectionMcNemar"], {"exp2Only": 0, "exp3Only": 0, "exactTwoSidedPValue": 1.0})
+        self.assertEqual([step["step"] for step in round_one["featureAdditionComparison"]["steps"]], ["exp2", "+E1", "+E1+E2", "+E1+E2+E3"])
         self.assertEqual(score["truthReadAfterBothRoundsFrozen"], True)
         self.assertNotIn("alias-a", output.read_text(encoding="utf-8"))
+        report = output.with_suffix(".md").read_text(encoding="utf-8")
+        self.assertIn("기능 단계 비교", report)
+        self.assertNotIn("alias-a", report)
 
     def test_modified_frozen_result_is_rejected_before_truth_is_read(self):
         frozen_exp3 = self.freeze.parent / "exp3.json"

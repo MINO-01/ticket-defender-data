@@ -439,7 +439,11 @@ def score_exp3(*, freeze_dir: Path, truth_path: Path, account_map_path: Path, ou
                 "groupPrecisionAt5": values["groupPrecisionAt5"],
                 "groupPrecisionAt10": values["groupPrecisionAt10"],
                 "groupRecallAt5": values["groupRecallAt5"],
+                "candidatePrecisionAt5": values["candidatePrecisionAt5"],
+                "candidatePrecisionAt20": values["candidatePrecisionAt20"],
                 "normalHighExposureGroupCount": values["normalHighExposureGroupCount"],
+                "normalGroupCount": values["normalGroupCount"],
+                "normalHighExposureAccountCount": values["normalHighExposureAccountCount"],
                 "uniqueReviewAccountsAt5": values["uniqueReviewAccountsAt5"],
                 "investigationCostAccountsPerMatchedGroupAt5": values["investigationCostAccountsPerMatchedGroupAt5"],
             })
@@ -487,16 +491,24 @@ def _markdown_report(output: dict[str, Any]) -> str:
     for round_number in ("1", "2"):
         result = output["evaluations"][round_number]
         lines.extend([f"## 평가 회차 {round_number}", "", "### 기능 단계 비교", "",
-                      "| 단계 | Group Precision@5 | Group Recall@5 | 정상 집단 HIGH 수 | 고유 검토 계정 수 | 매칭 집단당 조사 계정 수 |",
-                      "| --- | ---: | ---: | ---: | ---: | ---: |"])
+                      "| 단계 | Group P@3 | Group P@5 | Group P@10 | Group Recall@5 | 정상 집단 HIGH 노출/전체 | HIGH 정상 계정 수 | 후보 Precision@5 | 후보 Precision@20 | 고유 검토 계정 수 | 매칭 집단당 조사 계정 수 |",
+                      "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"])
         for item in result["featureAdditionComparison"]["steps"]:
-            lines.append("| {step} | {precision} | {recall} | {normal} | {reviewed} | {cost} |".format(
-                step=item["step"], precision=_display_metric(item["groupPrecisionAt5"]),
-                recall=_display_metric(item["groupRecallAt5"]),
-                normal=_display_metric(item["normalHighExposureGroupCount"]),
+            normal_groups = "{}/{}".format(_display_metric(item["normalHighExposureGroupCount"]),
+                                             _display_metric(item["normalGroupCount"]))
+            lines.append("| {step} | {p3} | {p5} | {p10} | {recall} | {normal} | {normal_accounts} | {candidate5} | {candidate20} | {reviewed} | {cost} |".format(
+                step=item["step"], p3=_display_metric(item["groupPrecisionAt3"]),
+                p5=_display_metric(item["groupPrecisionAt5"]), p10=_display_metric(item["groupPrecisionAt10"]),
+                recall=_display_metric(item["groupRecallAt5"]), normal=normal_groups,
+                normal_accounts=_display_metric(item["normalHighExposureAccountCount"]),
+                candidate5=_display_metric(item["candidatePrecisionAt5"]),
+                candidate20=_display_metric(item["candidatePrecisionAt20"]),
                 reviewed=_display_metric(item["uniqueReviewAccountsAt5"]),
                 cost=_display_metric(item["investigationCostAccountsPerMatchedGroupAt5"]),
             ))
+        paired = result["pairedGroupDetectionMcNemar"]
+        lines.extend(["", "집단 검출 McNemar: exp2만 {exp2}, exp3만 {exp3}, 양측 p={p}".format(
+            exp2=paired["exp2Only"], exp3=paired["exp3Only"], p=paired["exactTwoSidedPValue"]), ""])
         lines.extend(["", "### 가설 판정", "", "| 가설 | 상태 |", "| --- | --- |"])
         for hypothesis, value in result["hypotheses"].items():
             lines.append(f"| {hypothesis} | {value['status']} |")

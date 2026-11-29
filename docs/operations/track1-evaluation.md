@@ -82,7 +82,7 @@ python -m evaluation.track1 compare-exp3 freeze `
   --output-dir D:\ticket-defender-private-results\frozen
 ```
 
-`freeze`는 모델 결과 세 개를 복사하고 파일 및 manifest SHA-256을 기록한다. 두 평가 회차에 각각 다른 UUID를 사용해 `--round 1`과 `--round 2`를 한 번씩 실행하고 같은 출력 루트에 보관한다. 이 명령은 정답이나 PR 7 대응표 경로를 받지 않으며 두 파일을 열 수 없다. 같은 동결 디렉터리는 덮어쓰지 않는다.
+`freeze`는 다섯 모델(`v2`, `exp2`, `exp3_e1`, `exp3_e1_e2`, `exp3`) 결과 파일을 모두 받아야 실행되며, 다섯 파일을 복사하고 파일 및 manifest SHA-256을 기록한다. 한 모델이라도 없으면 동결하지 않는다. 두 평가 회차에 각각 다른 UUID를 사용해 `--round 1`과 `--round 2`를 한 번씩 실행하고 같은 출력 루트에 보관한다. 이 명령은 정답이나 PR 7 대응표 경로를 받지 않으며 두 파일을 열 수 없다. 같은 동결 디렉터리는 덮어쓰지 않는다.
 
 채점 전용 정답 파일은 `{"accountRoles":{"평가계정":"SCALPER_G1 또는 NORMAL_F1 또는 미확정 역할"}}` 형식이다. `NORMAL_*` 값은 정상 집단 ID를 겸한다. 대응표는 `{"candidateToTruthAccount":{"후보의 가명 참조":"평가계정"}}` 형식이며, 두 파일 모두 저장소 밖에 보관한다.
 

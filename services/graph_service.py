@@ -588,12 +588,14 @@ class GraphService:
                 if edge_count == 0:
                     return algorithm
                 projection_created = True
+                # GDS 2.x legacy Cypher projection은 관계 쿼리의 추가 열(weight)을 관계 속성으로 투영한다.
+                # relationshipProperties는 이 프로시저의 설정 키가 아니므로 넘기면 실제 GDS가 호출을 거부한다.
                 projection = await session.run("""
                     CALL gds.graph.project.cypher(
                       $graph_name,
                       'MATCH (n {jobId: $job_id}) WHERE n:TD36Account OR n:TD36Token RETURN id(n) AS id',
                       'MATCH (a:TD36Account {jobId: $job_id})-[r:TD36_SIGNAL {jobId: $job_id}]->(t:TD36Token {jobId: $job_id}) RETURN id(a) AS source, id(t) AS target, r.weight AS weight',
-                      {relationshipProperties: 'weight', validateRelationships: true, parameters: {job_id: $job_id}}
+                      {validateRelationships: true, parameters: {job_id: $job_id}}
                     ) YIELD nodeCount RETURN nodeCount
                     """, graph_name=graph_name, job_id=job_id)
                 projection_record = await projection.single()

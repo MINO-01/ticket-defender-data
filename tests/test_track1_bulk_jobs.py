@@ -568,3 +568,20 @@ class BulkJobHttpContractTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_bulk_legacy_cypher_projection_does_not_pass_an_unknown_config_key():
+    """GDS 2.6.6 legacy Cypher projection은 relationshipProperties 설정 키를 거부한다.
+
+    관계 속성은 관계 쿼리의 weight 열로 투영되므로 설정에는 넣지 않는다(실제 GDS 재현 결과).
+    """
+    import inspect
+    import re
+
+    from services.graph_service import GraphService
+
+    source = inspect.getsource(GraphService.analyze_bulk_sqlite)
+    call = re.search(r"CALL gds\.graph\.project\.cypher\((.*?)\) YIELD", source, re.S)
+    assert call is not None
+    assert "r.weight AS weight" in call.group(1)
+    assert "relationshipProperties" not in call.group(1)

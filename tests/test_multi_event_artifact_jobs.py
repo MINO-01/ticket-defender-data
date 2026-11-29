@@ -495,11 +495,12 @@ def test_high_quantity_reason_uses_only_complete_verified_active_quantities(tmp_
     assert performances == {}
 
 
-def test_exp3_artifact_opt_in_builds_reserved_at_windows_and_rebooking_candidates(tmp_path):
+@pytest.mark.parametrize("single_scope_e1", [False, True], ids=["existing-cross-performance", "single-performance"])
+def test_exp3_artifact_opt_in_builds_candidate_from_e1_relation(tmp_path, single_scope_e1):
     scopes = _scopes()
     reserved_times = ["2025-12-31T23:59:45Z", "2025-12-30T23:59:45Z"]
     rows = [
-        _ticket(scope, "a", index + 1, index + 1,
+        _ticket(scope, "a" if not single_scope_e1 or index == 0 else "c", index + 1, index + 1,
                 ipHash=_hash(555), ipNetworkType="RESIDENTIAL",
                 purchasedAt="2025-12-01T12:00:00Z", reservedAt=reserved_times[index])
         for index, scope in enumerate(scopes)
@@ -513,21 +514,23 @@ def test_exp3_artifact_opt_in_builds_reserved_at_windows_and_rebooking_candidate
                               if item["recordType"] == "EXP3_QUANTITY_SCOPE_MANIFEST"
                               and item["eventId"] == scope.event_id)
         scope_manifest["rebookingEvidenceStatus"] = "COMPLETE"
-        scope_manifest["expectedCancellationEventCount"] = 1
+        has_cancellation = not single_scope_e1 or index == 0
+        scope_manifest["expectedCancellationEventCount"] = 1 if has_cancellation else 0
         reservation = next(item for item in sidecar_rows
                            if item["recordType"] == "EXP3_REBOOKING_EVENT"
                            and item["eventId"] == scope.event_id)
         reservation["eventAt"] = reserved_times[index]
-        sidecar_rows.append({
-            **{key: reservation[key] for key in (
-                "contractVersion", "analysisId", "tenantId", "supplierNamespace", "eventId",
-                "performanceId", "ledgerVersionId", "hmacPurpose", "hmacKeyVersion",
-                "sourceVersion", "sourceAsOf", "analysisStartAt", "analysisEndAt",
-            )},
-            "recordType": "EXP3_REBOOKING_EVENT", "accountHmac": _hash("b"),
-            "ticketHmac": _hash(index + 40), "eventType": "CANCELLED",
-            "eventAt": cancellation_at[index], "seatZone": "BALCONY", "seatRow": "R1", "seatNumber": "12",
-        })
+        if has_cancellation:
+            sidecar_rows.append({
+                **{key: reservation[key] for key in (
+                    "contractVersion", "analysisId", "tenantId", "supplierNamespace", "eventId",
+                    "performanceId", "ledgerVersionId", "hmacPurpose", "hmacKeyVersion",
+                    "sourceVersion", "sourceAsOf", "analysisStartAt", "analysisEndAt",
+                )},
+                "recordType": "EXP3_REBOOKING_EVENT", "accountHmac": _hash("b"),
+                "ticketHmac": _hash(index + 40), "eventType": "CANCELLED",
+                "eventAt": cancellation_at[index], "seatZone": "BALCONY", "seatRow": "R1", "seatNumber": "12",
+            })
     sidecar = b"".join(json.dumps(item, separators=(",", ":")).encode() + b"\n" for item in sidecar_rows)
     payload = sidecar_manifest.model_dump(by_alias=True, mode="json")
     payload["scoreVersion"] = "score-v3-exp3-continuity"
@@ -552,7 +555,7 @@ def test_exp3_artifact_opt_in_builds_reserved_at_windows_and_rebooking_candidate
             "SELECT scope_id,cancelled_by_account,reserved_by_account,repeated FROM mei_artifact_exp3_e1_relations WHERE job_id=? ORDER BY scope_id",
             (accepted.job_id,),
         ).fetchall()
-        assert len(relations) == 2
+        assert len(relations) == (1 if single_scope_e1 else 2)
         assert all(row["cancelled_by_account"] == _hash("b") for row in relations)
         assert all(row["reserved_by_account"] == _hash("a") for row in relations)
         assert all(row["repeated"] == 0 for row in relations)
@@ -589,9 +592,16 @@ def test_exp3_artifact_opt_in_builds_reserved_at_windows_and_rebooking_candidate
         summary = json.loads(summary_row["summary_json"])
         assert summary["scoreVersion"] == "score-v3-exp3-continuity"
         assert summary["scoreBreakdown"]["L"] == pytest.approx(0.3)
-        assert summary["scoreBreakdown"]["R"] == pytest.approx(1 / 3)
+        assert summary["scoreBreakdown"]["R"] == pytest.approx(0.0 if single_scope_e1 else 1 / 3)
         assert "E2_RESOURCE_RETENTION_UNVERIFIED" in summary["unavailableSignals"]
         assert "REBOOK_CHAIN" in {reason["code"] for reason in summary["reasons"]}
+        # Spring 계약: E1 근거는 reasons로만 전달하고 회차 간 관계 행으로 내보내지 않는다.
+        exported = db.execute(
+            "SELECT signal_type,source_scope_count FROM mei_artifact_relationships WHERE job_id=? AND candidate_id=?",
+            (accepted.job_id, candidate["candidate_id"]),
+        ).fetchall()
+        assert "REBOOK_CHAIN" not in {row["signal_type"] for row in exported}
+        assert summary["verifiedRelationshipCount"] == sum(row["source_scope_count"] for row in exported)
 
 
 @pytest.mark.skipif(

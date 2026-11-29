@@ -417,9 +417,9 @@ class MultiEventCandidateSummary(BaseModel):
     projection_version: ArtifactProjectionVersion = Field(alias="projectionVersion")
     distinct_account_count: StrictInt = Field(alias="distinctAccountCount", ge=2)
     distinct_event_count: StrictInt = Field(alias="distinctEventCount", ge=1)
-    distinct_performance_count: StrictInt = Field(alias="distinctPerformanceCount", ge=2)
-    verified_relationship_count: StrictInt = Field(alias="verifiedRelationshipCount", ge=1)
-    source_scopes: list[MultiEventLedgerScope] = Field(alias="sourceScopes", min_length=2, max_length=500)
+    distinct_performance_count: StrictInt = Field(alias="distinctPerformanceCount", ge=1)
+    verified_relationship_count: StrictInt = Field(alias="verifiedRelationshipCount", ge=0)
+    source_scopes: list[MultiEventLedgerScope] = Field(alias="sourceScopes", min_length=1, max_length=500)
     available_signals: list[str] = Field(alias="availableSignals", max_length=10)
     excluded_signals: list[str] = Field(alias="excludedSignals", max_length=10)
     unavailable_signals: list[str] = Field(alias="unavailableSignals", max_length=10)
@@ -430,6 +430,18 @@ class MultiEventCandidateSummary(BaseModel):
     child_count: StrictInt = Field(default=0, alias="childCount", ge=0)
     family_score: float | None = Field(default=None, alias="familyScore", ge=0, le=1, allow_inf_nan=False)
     reasons: list["MultiEventEvidenceReason"] = Field(default_factory=list, max_length=10)
+
+    @model_validator(mode="after")
+    def validate_exp2_candidate_scope_count(self):
+        if self.score_version != "score-v3-exp3-continuity" and (
+            self.distinct_performance_count < 2 or len(self.source_scopes) < 2
+            or self.verified_relationship_count < 1
+        ):
+            raise PydanticCustomError(
+                "multi_event_candidate_scope_required",
+                "Exp2 candidates require two distinct performances and a verified relationship",
+            )
+        return self
 
 
 class MultiEventEvidenceReason(BaseModel):

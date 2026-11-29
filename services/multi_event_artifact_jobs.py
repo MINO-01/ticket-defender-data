@@ -1331,7 +1331,7 @@ class MultiEventArtifactJobRepository:
             self._charge_evidence(db, job_id, candidate_id, inserted, budget)
 
     def _build_exp3_e1_candidates(self, db, job_id: str, manifest, budget: dict) -> None:
-        """Seed exact account pairs with E1 relations in at least two performances."""
+        """Seed an exact account-pair candidate from any valid E1 relation."""
         rows = db.execute("""
             SELECT r.scope_id,
                    CASE WHEN cancelled_by_account<reserved_by_account THEN cancelled_by_account ELSE reserved_by_account END left_account,
@@ -1349,8 +1349,6 @@ class MultiEventArtifactJobRepository:
                 (row["scope_id"], row["performance_id"]),
             )
         for accounts, pair_scopes in sorted(groups.items()):
-            if len({performance for _, performance in pair_scopes}) < 2:
-                continue
             candidate_id = self._register_candidate(
                 db, job_id, manifest, [{"account_id": accounts[0]}, {"account_id": accounts[1]}], budget,
             )
@@ -1914,7 +1912,8 @@ class MultiEventArtifactJobRepository:
             ORDER BY 1,2
         """, (job_id, candidate_id, STABLE_ACCOUNT_COCLUSTER, job_id, candidate_id,
               job_id, candidate_id)).fetchall()
-        if len(relation_rows) < 2 or len(relation_rows) > MAX_CANDIDATE_EVIDENCE_GROUPS:
+        minimum_relation_rows = 1 if any(row["relation_type"] == "REBOOK_CHAIN" for row in relation_rows) else 2
+        if len(relation_rows) < minimum_relation_rows or len(relation_rows) > MAX_CANDIDATE_EVIDENCE_GROUPS:
             raise MultiEventResourceLimit("CANDIDATE_EVIDENCE_LIMIT_EXCEEDED")
         scopes_by_type: dict[str, list[int]] = {}
         for row in relation_rows:
@@ -2109,7 +2108,12 @@ class MultiEventArtifactJobRepository:
         if len(member_reasons) != member_count:
             raise RuntimeError("MULTI_EVENT_MEMBER_REASON_COUNT_MISMATCH")
 
+        # E1 재예매 근거는 reasons와 availableSignals로만 전달합니다. Spring 관계 행 계약은
+        # 회차를 가로지르는 기존 관계 유형만 받으므로 REBOOK_CHAIN은 관계 행과 관계 수에서 제외합니다.
+        exported_relation_count = sum(1 for row in relation_rows if row["relation_type"] != "REBOOK_CHAIN")
         for relation_type, relation_scope_ids in sorted(scopes_by_type.items()):
+            if relation_type == "REBOOK_CHAIN":
+                continue
             relation_scopes = sorted((_public_scope(scope_by_id[index]) for index in relation_scope_ids), key=lambda item: item.key)
             rel_id = "rel-" + hashlib.sha256(f"MEI_REL|{candidate_id}|{relation_type}".encode("utf-8")).hexdigest()
             scope_json = json.dumps([scope.model_dump(mode="json", by_alias=True) for scope in relation_scopes], sort_keys=True, separators=(",", ":"))
@@ -2124,7 +2128,7 @@ class MultiEventArtifactJobRepository:
             distinctAccountCount=member_count,
             distinctEventCount=distinct_event_count,
             distinctPerformanceCount=distinct_performance_count,
-            verifiedRelationshipCount=len(relation_rows),
+            verifiedRelationshipCount=exported_relation_count,
             sourceScopes=source_scopes,
             availableSignals=sorted(available_signals),
             excludedSignals=sorted(excluded_signals),

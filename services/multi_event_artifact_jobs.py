@@ -1331,7 +1331,7 @@ class MultiEventArtifactJobRepository:
             self._charge_evidence(db, job_id, candidate_id, inserted, budget)
 
     def _build_exp3_e1_candidates(self, db, job_id: str, manifest, budget: dict) -> None:
-        """Seed exact account pairs with E1 relations in at least two performances."""
+        """Seed an exact account-pair candidate from any valid E1 relation."""
         rows = db.execute("""
             SELECT r.scope_id,
                    CASE WHEN cancelled_by_account<reserved_by_account THEN cancelled_by_account ELSE reserved_by_account END left_account,
@@ -1349,8 +1349,6 @@ class MultiEventArtifactJobRepository:
                 (row["scope_id"], row["performance_id"]),
             )
         for accounts, pair_scopes in sorted(groups.items()):
-            if len({performance for _, performance in pair_scopes}) < 2:
-                continue
             candidate_id = self._register_candidate(
                 db, job_id, manifest, [{"account_id": accounts[0]}, {"account_id": accounts[1]}], budget,
             )
@@ -1914,7 +1912,8 @@ class MultiEventArtifactJobRepository:
             ORDER BY 1,2
         """, (job_id, candidate_id, STABLE_ACCOUNT_COCLUSTER, job_id, candidate_id,
               job_id, candidate_id)).fetchall()
-        if len(relation_rows) < 2 or len(relation_rows) > MAX_CANDIDATE_EVIDENCE_GROUPS:
+        minimum_relation_rows = 1 if any(row["relation_type"] == "REBOOK_CHAIN" for row in relation_rows) else 2
+        if len(relation_rows) < minimum_relation_rows or len(relation_rows) > MAX_CANDIDATE_EVIDENCE_GROUPS:
             raise MultiEventResourceLimit("CANDIDATE_EVIDENCE_LIMIT_EXCEEDED")
         scopes_by_type: dict[str, list[int]] = {}
         for row in relation_rows:

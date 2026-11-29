@@ -16,6 +16,7 @@ from .models import BaselineOutput, EvaluationDataset
 from .results import default_results_dir, write_results
 from .synthetic import DEFAULT_SEED, build_synthetic_suite
 from .exp2_compare import compare_exp2
+from .exp3_compare import freeze_exp3, score_exp3
 
 
 def _repository_root() -> Path:
@@ -109,6 +110,22 @@ def run_exp2_compare(args: argparse.Namespace) -> dict[str, Path]:
     return {"result": compare_exp2(args.tickets, args.truth, args.output_dir)}
 
 
+def run_exp3_freeze(args: argparse.Namespace) -> dict[str, Path]:
+    return {"freeze": freeze_exp3(
+        evaluation_id=args.evaluation_id, evaluation_round=args.evaluation_round,
+        v2_path=args.v2, exp2_path=args.exp2, exp3_e1_path=args.exp3_e1,
+        exp3_e1_e2_path=args.exp3_e1_e2, exp3_path=args.exp3,
+        output_dir=args.output_dir,
+    )}
+
+
+def run_exp3_score(args: argparse.Namespace) -> dict[str, Path]:
+    return {"score": score_exp3(
+        freeze_dir=args.freeze_dir, truth_path=args.truth, account_map_path=args.account_map,
+        output_dir=args.output_dir,
+    )}
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Offline Track 1 effectiveness evaluation")
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -135,6 +152,25 @@ def build_parser() -> argparse.ArgumentParser:
     compare.add_argument("--truth", type=Path, required=True, help="Separate account-to-role truth JSON outside the repository")
     compare.add_argument("--output-dir", type=Path, required=True, help="External output directory")
     compare.set_defaults(handler=run_exp2_compare)
+
+    compare_exp3_parser = subparsers.add_parser("compare-exp3", help="Freeze model outputs, then score the sealed evaluation")
+    exp3_steps = compare_exp3_parser.add_subparsers(dest="exp3_step", required=True)
+    freeze = exp3_steps.add_parser("freeze", help="Freeze v2, exp2 and exp3 feature-step outputs without opening truth")
+    freeze.add_argument("--evaluation-id", required=True, help="UUID shared by the five completed model and feature-step results")
+    freeze.add_argument("--round", dest="evaluation_round", type=int, choices=(1, 2), required=True, help="Pre-registered evaluation round")
+    freeze.add_argument("--v2", type=Path, required=True, help="External v2 result JSON")
+    freeze.add_argument("--exp2", type=Path, required=True, help="External exp2 result JSON")
+    freeze.add_argument("--exp3-e1", type=Path, required=True, help="External exp3 result with E1 enabled")
+    freeze.add_argument("--exp3-e1-e2", type=Path, required=True, help="External exp3 result with E1 and E2 enabled")
+    freeze.add_argument("--exp3", type=Path, required=True, help="External exp3 result JSON")
+    freeze.add_argument("--output-dir", type=Path, required=True, help="External freeze directory")
+    freeze.set_defaults(handler=run_exp3_freeze)
+    score = exp3_steps.add_parser("score", help="Verify a completed freeze, then open truth and optional mapping")
+    score.add_argument("--freeze-dir", type=Path, required=True, help="Parent directory containing the verified round 1 and round 2 freeze directories")
+    score.add_argument("--truth", type=Path, required=True, help="External account-role and normal-group truth JSON")
+    score.add_argument("--account-map", type=Path, required=True, help="External PR 7 candidateToTruthAccount mapping JSON")
+    score.add_argument("--output-dir", type=Path, required=True, help="External aggregate result directory")
+    score.set_defaults(handler=run_exp3_score)
     return parser
 
 

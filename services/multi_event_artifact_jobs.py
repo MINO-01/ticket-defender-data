@@ -2108,7 +2108,12 @@ class MultiEventArtifactJobRepository:
         if len(member_reasons) != member_count:
             raise RuntimeError("MULTI_EVENT_MEMBER_REASON_COUNT_MISMATCH")
 
+        # E1 재예매 근거는 reasons와 availableSignals로만 전달합니다. Spring 관계 행 계약은
+        # 회차를 가로지르는 기존 관계 유형만 받으므로 REBOOK_CHAIN은 관계 행과 관계 수에서 제외합니다.
+        exported_relation_count = sum(1 for row in relation_rows if row["relation_type"] != "REBOOK_CHAIN")
         for relation_type, relation_scope_ids in sorted(scopes_by_type.items()):
+            if relation_type == "REBOOK_CHAIN":
+                continue
             relation_scopes = sorted((_public_scope(scope_by_id[index]) for index in relation_scope_ids), key=lambda item: item.key)
             rel_id = "rel-" + hashlib.sha256(f"MEI_REL|{candidate_id}|{relation_type}".encode("utf-8")).hexdigest()
             scope_json = json.dumps([scope.model_dump(mode="json", by_alias=True) for scope in relation_scopes], sort_keys=True, separators=(",", ":"))
@@ -2123,7 +2128,7 @@ class MultiEventArtifactJobRepository:
             distinctAccountCount=member_count,
             distinctEventCount=distinct_event_count,
             distinctPerformanceCount=distinct_performance_count,
-            verifiedRelationshipCount=len(relation_rows),
+            verifiedRelationshipCount=exported_relation_count,
             sourceScopes=source_scopes,
             availableSignals=sorted(available_signals),
             excludedSignals=sorted(excluded_signals),

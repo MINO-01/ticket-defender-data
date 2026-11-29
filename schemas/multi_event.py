@@ -418,7 +418,7 @@ class MultiEventCandidateSummary(BaseModel):
     distinct_account_count: StrictInt = Field(alias="distinctAccountCount", ge=2)
     distinct_event_count: StrictInt = Field(alias="distinctEventCount", ge=1)
     distinct_performance_count: StrictInt = Field(alias="distinctPerformanceCount", ge=1)
-    verified_relationship_count: StrictInt = Field(alias="verifiedRelationshipCount", ge=1)
+    verified_relationship_count: StrictInt = Field(alias="verifiedRelationshipCount", ge=0)
     source_scopes: list[MultiEventLedgerScope] = Field(alias="sourceScopes", min_length=1, max_length=500)
     available_signals: list[str] = Field(alias="availableSignals", max_length=10)
     excluded_signals: list[str] = Field(alias="excludedSignals", max_length=10)
@@ -435,10 +435,11 @@ class MultiEventCandidateSummary(BaseModel):
     def validate_exp2_candidate_scope_count(self):
         if self.score_version != "score-v3-exp3-continuity" and (
             self.distinct_performance_count < 2 or len(self.source_scopes) < 2
+            or self.verified_relationship_count < 1
         ):
             raise PydanticCustomError(
                 "multi_event_candidate_scope_required",
-                "Exp2 candidates require at least two distinct performances",
+                "Exp2 candidates require two distinct performances and a verified relationship",
             )
         return self
 

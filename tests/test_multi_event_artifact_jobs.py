@@ -595,6 +595,13 @@ def test_exp3_artifact_opt_in_builds_candidate_from_e1_relation(tmp_path, single
         assert summary["scoreBreakdown"]["R"] == pytest.approx(0.0 if single_scope_e1 else 1 / 3)
         assert "E2_RESOURCE_RETENTION_UNVERIFIED" in summary["unavailableSignals"]
         assert "REBOOK_CHAIN" in {reason["code"] for reason in summary["reasons"]}
+        # Spring 계약: E1 근거는 reasons로만 전달하고 회차 간 관계 행으로 내보내지 않는다.
+        exported = db.execute(
+            "SELECT signal_type,source_scope_count FROM mei_artifact_relationships WHERE job_id=? AND candidate_id=?",
+            (accepted.job_id, candidate["candidate_id"]),
+        ).fetchall()
+        assert "REBOOK_CHAIN" not in {row["signal_type"] for row in exported}
+        assert summary["verifiedRelationshipCount"] == sum(row["source_scope_count"] for row in exported)
 
 
 @pytest.mark.skipif(

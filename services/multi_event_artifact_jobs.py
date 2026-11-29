@@ -461,10 +461,16 @@ class MultiEventArtifactJobRepository:
         if not row:
             raise HTTPException(404, detail={"code": "MULTI_EVENT_JOB_NOT_FOUND"})
         manifest = MultiEventArtifactManifest.model_validate_json(row["manifest_json"], context=STORED_CONTEXT)
+        algorithm_version = row["algorithm_version"]
+        if algorithm_version:
+            runtime, separator, model_versions = algorithm_version.partition(";")
+            expected_model_versions = f"{manifest.projection_version};{manifest.score_version}"
+            if separator and model_versions == expected_model_versions:
+                algorithm_version = runtime
         return MultiEventArtifactJobStatus(
             jobId=job_id, status=row["status"], inputRecordCount=row["input_record_count"],
             processedRecordCount=row["processed_record_count"], candidateCount=row["candidate_count"],
-            algorithmVersion=row["algorithm_version"], failureCode=row["failure_code"],
+            algorithmVersion=algorithm_version, failureCode=row["failure_code"],
             ledgerVersionSetDigest=manifest.ledger_version_set_digest,
             createdAt=datetime.fromisoformat(row["created_at"]), updatedAt=datetime.fromisoformat(row["updated_at"]),
         )

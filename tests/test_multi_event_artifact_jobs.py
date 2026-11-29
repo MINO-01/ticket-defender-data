@@ -275,6 +275,29 @@ def test_artifact_stream_accepts_more_than_legacy_json_limit_with_light_sink(tmp
     assert status.processed_record_count == 50_001
 
 
+def test_status_exposes_gds_runtime_version_separately_from_manifest_model_versions(tmp_path):
+    scopes = _scopes()
+    _, manifest = _artifact(scopes, [_ticket(scopes[0], "a", 1, 1)])
+    repository = MultiEventArtifactJobRepository(tmp_path / "algorithm-version.sqlite")
+    accepted = repository.create("algorithm-version", manifest)
+    composite = f"gds-2.6.6;{manifest.projection_version};{manifest.score_version}"
+    with sqlite3.connect(repository.path) as db:
+        db.execute(
+            "UPDATE mei_artifact_jobs SET status='COMPLETED',input_record_count=1,"
+            "processed_record_count=1,candidate_count=0,algorithm_version=? WHERE job_id=?",
+            (composite, accepted.job_id),
+        )
+
+    status = repository.status(accepted.job_id)
+
+    assert status.algorithm_version == "gds-2.6.6"
+    with sqlite3.connect(repository.path) as db:
+        stored = db.execute(
+            "SELECT algorithm_version FROM mei_artifact_jobs WHERE job_id=?", (accepted.job_id,)
+        ).fetchone()[0]
+    assert stored == composite
+
+
 @pytest.mark.parametrize("failure_code", ["SHA256_MISMATCH", "RECORD_COUNT_MISMATCH"])
 def test_artifact_integrity_errors_are_rejected(tmp_path, failure_code):
     scopes = _scopes()

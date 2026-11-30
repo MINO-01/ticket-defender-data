@@ -726,10 +726,24 @@ def _scenario_hypotheses(
                     output["H3"] = not_assessable("completed day-three performance-B candidate results are missing")
                 else:
                     rows = [row for row in rows if h3["performanceId"] in row.get("performanceIds", [])]
-                    ranks = [_best_matching_rank(rows, named_scalpers[name], known) for name in ("G1", "G2", "G3")]
-                    family_ranks = [_best_matching_rank(rows, named_normals[name], known) for name in ("F1", "F2")]
-                    supported = all(rank is not None for rank in ranks + family_ranks) and max((rank for rank in ranks if rank is not None), default=0) < min((rank for rank in family_ranks if rank is not None), default=0)
-                    output["H3"] = {"status": "SUPPORTED" if supported else "NOT_SUPPORTED", "scalperBestRanks": ranks, "familyBestRanks": family_ranks}
+                    performance_accounts = {account for row in rows for account in row["accounts"]}
+                    comparison_groups = [
+                        (f"SCALPER_{name}", named_scalpers[name]) for name in ("G1", "G2", "G3")
+                    ] + [
+                        (f"NORMAL_{name}", named_normals[name]) for name in ("F1", "F2")
+                    ]
+                    absent_groups = [name for name, accounts in comparison_groups
+                                     if not (accounts & performance_accounts)]
+                    if absent_groups:
+                        output["H3"] = not_assessable(
+                            "required H1 comparison groups have no candidate representation on registered performance B: "
+                            + ", ".join(absent_groups)
+                        )
+                    else:
+                        ranks = [_best_matching_rank(rows, named_scalpers[name], known) for name in ("G1", "G2", "G3")]
+                        family_ranks = [_best_matching_rank(rows, named_normals[name], known) for name in ("F1", "F2")]
+                        supported = all(rank is not None for rank in ranks + family_ranks) and max((rank for rank in ranks if rank is not None), default=0) < min((rank for rank in family_ranks if rank is not None), default=0)
+                        output["H3"] = {"status": "SUPPORTED" if supported else "NOT_SUPPORTED", "scalperBestRanks": ranks, "familyBestRanks": family_ranks}
             elif not valid_groups:
                 output["H3"] = not_assessable("registered G1-G3 or F1-F2 truth role groups are missing")
             else:

@@ -299,3 +299,32 @@ class ScenarioSetRunTests(unittest.TestCase):
         self.assertEqual(hypotheses["H4"], {"status": "NOT_ASSESSABLE",
                                             "reason": "the registered scenario event is outside this evaluation set"})
         self.assertEqual(hypotheses["H10"]["status"], "SUPPORTED")
+
+    def test_h3_is_not_assessable_when_required_h1_groups_are_absent_on_performance_b(self):
+        performance_events = {"perf-A1": "EVT-A", "perf-B1": "EVT-A"}
+        rows = [{"candidateId": "b-candidate", "score": 0.5,
+                 "accounts": ["alias-g1", "alias-f1"], "performanceIds": ["perf-B1"]}]
+        manifests = []
+        for evaluation_round, evaluation_id in ((1, EVALUATION_ID), (2, EVALUATION_ID_2)):
+            paths = {model: write(self.root / f"h3-{evaluation_round}-{model}.json",
+                                  contract_result(model, rows, evaluation_id, performance_events=performance_events))
+                     for model in MODELS}
+            manifests.append(freeze_exp3(evaluation_id=evaluation_id, evaluation_round=evaluation_round, v2_path=paths["v2"],
+                                         exp2_path=paths["exp2"], exp3_e1_path=paths["exp3_e1"],
+                                         exp3_e1_e2_path=paths["exp3_e1_e2"], exp3_path=paths["exp3"],
+                                         output_dir=self.root / "h3-frozen"))
+        roles = {"g1": "SCALPER_G1", "g2": "SCALPER_G2", "g3": "SCALPER_G3",
+                 "f1": "NORMAL_F1", "f2": "NORMAL_F2"}
+        truth = write(self.root / "h3-truth.json", {"accountRoles": roles, "scenarioInputs": {
+            "H3": {"scenarioId": "day-three-b", "eventCode": "EVT-A", "performanceId": "perf-B1",
+                   "day": 3, "performanceName": "B", "roleSwap": ["P1", "P3"], "newBrowserProfile": True},
+        }})
+        mapping = write(self.root / "h3-map.json", {"candidateToTruthAccount": {
+            "alias-g1": "g1", "alias-g2": "g2", "alias-g3": "g3", "alias-f1": "f1", "alias-f2": "f2"}})
+        output = score_exp3(freeze_dir=self.root / "h3-frozen", truth_path=truth, account_map_path=mapping,
+                            output_dir=self.root / "h3-scores",
+                            expected_manifest_sha256s=[manifest_file_sha256(path) for path in manifests])
+        h3 = json.loads(output.read_text(encoding="utf-8"))["evaluations"]["1"]["hypotheses"]["H3"]
+        self.assertEqual(h3["status"], "NOT_ASSESSABLE")
+        self.assertIn("SCALPER_G2", h3["reason"])
+        self.assertIn("NORMAL_F2", h3["reason"])

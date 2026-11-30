@@ -1132,10 +1132,14 @@ def test_json_and_artifact_paths_produce_identical_candidates(tmp_path, monkeypa
     def summarize_artifact(summary):
         members = repository.member_page(job_id, summary.candidate_id, None, 500)
         relations = repository.relationship_page(job_id, summary.candidate_id, None, 500)
+        # E2 링크 필드는 exp3 전용이며 JSON 경로(exp2)에는 없습니다. exp2에서는 비어 있어야 합니다.
+        e2_fields = {"resource_continuity_verified_q", "resource_continuity_active_scopes", "resource_continuity_links"}
+        assert (summary.resource_continuity_verified_q, summary.resource_continuity_active_scopes,
+                summary.resource_continuity_links) == (None, [], [])
         return {
             "id": summary.candidate_id,
             "members": tuple(members.records),
-            "summary": summary.model_dump(mode="json", by_alias=True),
+            "summary": summary.model_dump(mode="json", by_alias=True, exclude=e2_fields),
             "member_reasons": [item.model_dump(mode="json", by_alias=True) for item in repository.member_reason_page(job_id, summary.candidate_id, None, 500).records],
             "relationships": sorted(
                 (relation.signal_type, tuple(sorted(scope.performance_id for scope in relation.source_scopes)))
@@ -1238,3 +1242,104 @@ def test_artifact_ip_window_only_cocluster_candidate_and_dormitory_counterexampl
     repository, job_id, _manifest = _run_artifact(tmp_path, monkeypatch, dorm_scopes, dorm, "dorm-ip")
     assert repository.status(job_id).status == "COMPLETED"
     assert repository.candidate_page(job_id, None, 10).total_count == 0
+
+
+def _e2_link_fixture(tmp_path, name):
+    """링크 표와 E2 문맥 표만 채운 결과 저장 상태를 만듭니다. 실제 판정은 별도 테스트가 검증합니다."""
+    scopes = _scopes()
+    main_raw, base_manifest = _artifact(scopes, [_ticket(scopes[0], "a", 1, 1), _ticket(scopes[1], "a", 2, 1)])
+    _sidecar, exp3_base = _exp3_quantity_sidecar(base_manifest)
+    payload = exp3_base.model_dump(by_alias=True, mode="json")
+    payload["scoreVersion"] = "score-v3-exp3-continuity"
+    payload["projectionVersion"] = "projection-v3-exp3-continuity-ipwindow-2offset"
+    manifest = MultiEventArtifactManifest.model_validate(payload)
+    repository = MultiEventArtifactJobRepository(tmp_path / name)
+    accepted = repository.create(name, manifest)
+    scope_by_id = {index: scope for index, scope in enumerate(manifest.ledger_scopes)}
+    return repository, accepted.job_id, scope_by_id
+
+
+def _insert_e2_rows(db, job_id, contexts, directed_links):
+    for candidate_id, (q, scope_ids) in contexts.items():
+        db.execute("""
+            INSERT INTO mei_artifact_candidates(job_id,candidate_id,priority_band,score,distinct_account_count,
+              distinct_event_count,distinct_performance_count,verified_relationship_count,summary_json)
+            VALUES(?,?,'LOW',0,2,1,1,1,'{}')
+        """, (job_id, candidate_id))
+        db.execute("""
+            INSERT INTO mei_artifact_exp3_e2_candidate_context(job_id,candidate_id,verified_q,active_scope_ids_json)
+            VALUES(?,?,?,?)
+        """, (job_id, candidate_id, q, json.dumps(scope_ids)))
+    for source_id, target_id, types in directed_links:
+        db.execute("""
+            INSERT INTO mei_artifact_exp3_e2_candidate_links(job_id,source_candidate_id,target_candidate_id,resource_types_json)
+            VALUES(?,?,?,?)
+        """, (job_id, source_id, target_id, json.dumps(types)))
+
+
+def test_e2_links_export_both_endpoints_when_two_resource_types_are_shared(tmp_path):
+    from schemas.multi_event import MultiEventResourceContinuityLink
+
+    repository, job_id, scope_by_id = _e2_link_fixture(tmp_path, "e2-two-types.sqlite")
+    left, right = "multi-" + "1" * 64, "multi-" + "2" * 64
+    types = ["device_id_hash", "refund_account_hash"]
+    with sqlite3.connect(repository.path) as db:
+        db.row_factory = sqlite3.Row
+        # 오른쪽 후보는 Q<0.95여도 두 유형 공유로 자격을 얻습니다(이전 Spring 차단 사례).
+        _insert_e2_rows(db, job_id, {left: (1.0, [0]), right: (1 / 3, [1])},
+                        [(left, right, types), (right, left, types)])
+        q, own_scopes, links = repository._candidate_e2_links(db, job_id, right, scope_by_id)
+    assert q == pytest.approx(1 / 3)
+    assert [scope.performance_id for scope in own_scopes] == [scope_by_id[1].performance_id]
+    assert len(links) == 1
+    link = MultiEventResourceContinuityLink.model_validate(links[0])
+    assert link.neighbor_candidate_id == left
+    assert link.shared_resource_types == types
+    assert link.endpoint_qualified and link.neighbor_endpoint_qualified
+    assert link.qualification_basis == "MULTI_TYPE_SHARED"
+    assert [scope.performance_id for scope in link.neighbor_active_scopes] == [scope_by_id[0].performance_id]
+    # 응답 링크에는 자원 HMAC 값이 없고 유형 이름만 있습니다.
+    assert set(links[0]) == {"neighborCandidateId", "sharedResourceTypes", "endpointQualified",
+                             "neighborEndpointQualified", "qualificationBasis", "neighborActiveScopes"}
+
+
+def test_e2_single_type_link_qualifies_only_the_verified_q_endpoint(tmp_path):
+    repository, job_id, scope_by_id = _e2_link_fixture(tmp_path, "e2-one-type.sqlite")
+    high, low = "multi-" + "3" * 64, "multi-" + "4" * 64
+    with sqlite3.connect(repository.path) as db:
+        db.row_factory = sqlite3.Row
+        _insert_e2_rows(db, job_id, {high: (1.0, [0]), low: (0.5, [1])}, [(high, low, ["device_id_hash"])])
+        _, _, high_links = repository._candidate_e2_links(db, job_id, high, scope_by_id)
+        _, _, low_links = repository._candidate_e2_links(db, job_id, low, scope_by_id)
+        none_q, none_scopes, none_links = repository._candidate_e2_links(db, job_id, "multi-" + "5" * 64, scope_by_id)
+    assert (high_links[0]["endpointQualified"], high_links[0]["neighborEndpointQualified"]) == (True, False)
+    assert high_links[0]["qualificationBasis"] == "SINGLE_TYPE_VERIFIED_Q"
+    assert (low_links[0]["endpointQualified"], low_links[0]["neighborEndpointQualified"]) == (False, True)
+    assert low_links[0]["qualificationBasis"] == "NOT_QUALIFIED"
+    assert (none_q, none_scopes, none_links) == (None, [], [])
+
+
+def test_e2_link_schema_rejects_inconsistent_direction_and_basis():
+    from schemas.multi_event import MultiEventResourceContinuityLink
+
+    scope = {
+        "eventId": "event-a", "performanceId": str(uuid4()), "ledgerVersionId": str(uuid4()),
+        "sourceBatchId": "batch-a",
+    }
+    base = {
+        "neighborCandidateId": "multi-" + "6" * 64, "sharedResourceTypes": ["device_id_hash"],
+        "endpointQualified": True, "neighborEndpointQualified": False,
+        "qualificationBasis": "SINGLE_TYPE_VERIFIED_Q", "neighborActiveScopes": [scope],
+    }
+    MultiEventResourceContinuityLink.model_validate(base)
+    for change in (
+        {"endpointQualified": False, "neighborEndpointQualified": False, "qualificationBasis": "NOT_QUALIFIED"},
+        {"sharedResourceTypes": ["refund_account_hash", "device_id_hash"]},
+        {"sharedResourceTypes": ["device_id_hash", "refund_account_hash"], "neighborEndpointQualified": False,
+         "qualificationBasis": "MULTI_TYPE_SHARED"},
+        {"qualificationBasis": "NOT_QUALIFIED"},
+        {"sharedResourceTypes": ["payment_hash"]},
+        {"neighborCandidateId": "candidate-x"},
+    ):
+        with pytest.raises(ValidationError):
+            MultiEventResourceContinuityLink.model_validate({**base, **change})

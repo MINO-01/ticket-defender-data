@@ -266,6 +266,12 @@ class MultiEventArtifactJobRepository:
                   FOREIGN KEY(job_id,source_candidate_id) REFERENCES mei_artifact_candidates(job_id,candidate_id) ON DELETE CASCADE,
                   FOREIGN KEY(job_id,target_candidate_id) REFERENCES mei_artifact_candidates(job_id,candidate_id) ON DELETE CASCADE
                 );
+                CREATE TABLE IF NOT EXISTS mei_artifact_exp3_e2_candidate_context (
+                  job_id TEXT NOT NULL, candidate_id TEXT NOT NULL, verified_q REAL,
+                  active_scope_ids_json TEXT NOT NULL,
+                  PRIMARY KEY(job_id,candidate_id),
+                  FOREIGN KEY(job_id,candidate_id) REFERENCES mei_artifact_candidates(job_id,candidate_id) ON DELETE CASCADE
+                );
                 CREATE TABLE IF NOT EXISTS mei_artifact_quantities (
                   job_id TEXT NOT NULL, scope_id INTEGER NOT NULL, account_id TEXT NOT NULL,
                   row_ordinal INTEGER NOT NULL, quantity INTEGER, purchase_limit INTEGER,
@@ -507,7 +513,7 @@ class MultiEventArtifactJobRepository:
 
     def clear_stage(self, job_id: str) -> None:
         with _connect(self.path) as db:
-            for table in ("mei_artifact_exp3_e2_candidate_links", "mei_artifact_candidate_e1", "mei_artifact_candidate_cocluster", "mei_artifact_cocluster_members", "mei_artifact_candidate_evidence", "mei_artifact_candidate_scopes", "mei_artifact_candidate_member_reasons", "mei_artifact_candidate_members", "mei_artifact_relationships", "mei_artifact_candidates", "mei_artifact_evidence_members", "mei_artifact_evidence_groups", "mei_artifact_communities", "mei_artifact_exp3_e1_relations", "mei_artifact_quantity_contexts", "mei_artifact_exp3_rebooking_events", "mei_artifact_exp3_account_quantities", "mei_artifact_exp3_quantity_scopes", "mei_artifact_excluded_tokens", "mei_artifact_quantities", "mei_artifact_exp3_refund_observations", "mei_artifact_exp3_device_observations", "mei_artifact_exp3_ip_window_staging", "mei_artifact_ip_observations", "mei_artifact_ip_types", "mei_artifact_token_owners", "mei_artifact_accounts", "mei_artifact_cancelled_tickets", "mei_artifact_rows"):
+            for table in ("mei_artifact_exp3_e2_candidate_links", "mei_artifact_exp3_e2_candidate_context", "mei_artifact_candidate_e1", "mei_artifact_candidate_cocluster", "mei_artifact_cocluster_members", "mei_artifact_candidate_evidence", "mei_artifact_candidate_scopes", "mei_artifact_candidate_member_reasons", "mei_artifact_candidate_members", "mei_artifact_relationships", "mei_artifact_candidates", "mei_artifact_evidence_members", "mei_artifact_evidence_groups", "mei_artifact_communities", "mei_artifact_exp3_e1_relations", "mei_artifact_quantity_contexts", "mei_artifact_exp3_rebooking_events", "mei_artifact_exp3_account_quantities", "mei_artifact_exp3_quantity_scopes", "mei_artifact_excluded_tokens", "mei_artifact_quantities", "mei_artifact_exp3_refund_observations", "mei_artifact_exp3_device_observations", "mei_artifact_exp3_ip_window_staging", "mei_artifact_ip_observations", "mei_artifact_ip_types", "mei_artifact_token_owners", "mei_artifact_accounts", "mei_artifact_cancelled_tickets", "mei_artifact_rows"):
                 db.execute(f"DELETE FROM {table} WHERE job_id=?", (job_id,))
             db.execute("UPDATE mei_artifact_jobs SET input_record_count=0,processed_record_count=0,candidate_count=0,supplier_namespace=NULL,hmac_key_version=NULL WHERE job_id=?", (job_id,))
 
@@ -1451,6 +1457,12 @@ class MultiEventArtifactJobRepository:
                               for account in sorted(expected_accounts))
             if q_complete and ratios:
                 verified_q = sum(sorted(ratios)) / len(ratios)
+            # E2 자격 판정과 같은 P0와 Q를 Spring 재검증용으로 보존합니다. 점수 Q와 범위가 다를 수 있습니다.
+            db.execute("""
+                INSERT OR REPLACE INTO mei_artifact_exp3_e2_candidate_context(
+                  job_id,candidate_id,verified_q,active_scope_ids_json
+                ) VALUES(?,?,?,?)
+            """, (job_id, candidate_id, verified_q, json.dumps(selected_scope_ids, separators=(",", ":"))))
             members_by_candidate[candidate_id] = accounts
             candidates.append(E2Candidate(
                 candidate_id=candidate_id,
@@ -2120,6 +2132,10 @@ class MultiEventArtifactJobRepository:
             db.execute("INSERT OR REPLACE INTO mei_artifact_relationships(job_id,candidate_id,relationship_id,signal_type,account_count,source_scope_count,source_scopes_json) VALUES(?,?,?,?,?,?,?)",
                        (job_id, candidate_id, rel_id, relation_type, member_count, len(relation_scopes), scope_json))
 
+        e2_q, e2_active_scopes, e2_links = (
+            MultiEventArtifactJobRepository._candidate_e2_links(db, job_id, candidate_id, scope_by_id)
+            if manifest.score_version == SCORE_VERSION_EXP3 else (None, [], [])
+        )
         summary = MultiEventCandidateSummary(
             candidateId=candidate_id,
             priorityBand=priority_band_value,
@@ -2140,6 +2156,9 @@ class MultiEventArtifactJobRepository:
                 R=score_values.recurrence, score=score_values.score,
                 quantityStatus=score_values.quantity_status, quantityReason=score_values.quantity_reason,
             ),
+            resourceContinuityVerifiedQ=e2_q,
+            resourceContinuityActiveScopes=e2_active_scopes,
+            resourceContinuityLinks=e2_links,
         )
         db.execute("""
             UPDATE mei_artifact_candidates SET priority_band=?,score=?,distinct_account_count=?,
@@ -2149,6 +2168,62 @@ class MultiEventArtifactJobRepository:
               summary.distinct_event_count, summary.distinct_performance_count,
               summary.verified_relationship_count, summary.model_dump_json(by_alias=True), job_id, candidate_id))
         return member_count * len(scopes_by_type)
+
+    @staticmethod
+    def _candidate_e2_links(db, job_id: str, candidate_id: str, scope_by_id):
+        """후보 하나의 E2 직접 이웃을 방향별 자격과 함께 돌려줍니다.
+
+        링크 표에는 자격을 통과한 방향(source가 target의 P0를 더함)만 있습니다. 후보를 합치거나
+        이웃의 이웃으로 전이하지 않으며, 자원 HMAC 값은 응답에 넣지 않습니다.
+        """
+        rows = db.execute("""
+            SELECT source_candidate_id,target_candidate_id,resource_types_json
+            FROM mei_artifact_exp3_e2_candidate_links
+            WHERE job_id=? AND (source_candidate_id=? OR target_candidate_id=?)
+            ORDER BY source_candidate_id,target_candidate_id
+        """, (job_id, candidate_id, candidate_id)).fetchall()
+        if not rows:
+            return None, [], []
+
+        def context(target_id: str):
+            row = db.execute("""
+                SELECT verified_q,active_scope_ids_json FROM mei_artifact_exp3_e2_candidate_context
+                WHERE job_id=? AND candidate_id=?
+            """, (job_id, target_id)).fetchone()
+            if row is None:
+                raise RuntimeError("MULTI_EVENT_E2_CONTEXT_MISSING")
+            scopes = sorted((_public_scope(scope_by_id[index]) for index in json.loads(row["active_scope_ids_json"])),
+                            key=lambda item: item.key)
+            if not scopes:
+                raise RuntimeError("MULTI_EVENT_E2_CONTEXT_MISSING")
+            return row["verified_q"], scopes
+
+        by_neighbor: dict[str, dict] = {}
+        for row in rows:
+            outgoing = row["source_candidate_id"] == candidate_id
+            neighbor_id = row["target_candidate_id"] if outgoing else row["source_candidate_id"]
+            types = sorted(json.loads(row["resource_types_json"]))
+            item = by_neighbor.setdefault(neighbor_id, {"types": types, "out": False, "in": False})
+            if item["types"] != types:
+                raise RuntimeError("MULTI_EVENT_E2_LINK_TYPES_MISMATCH")
+            item["out" if outgoing else "in"] = True
+        own_q, own_scopes = context(candidate_id)
+        links = []
+        for neighbor_id in sorted(by_neighbor):
+            item = by_neighbor[neighbor_id]
+            if len(item["types"]) >= 2:
+                basis = "MULTI_TYPE_SHARED"
+            else:
+                basis = "SINGLE_TYPE_VERIFIED_Q" if item["out"] else "NOT_QUALIFIED"
+            links.append({
+                "neighborCandidateId": neighbor_id,
+                "sharedResourceTypes": item["types"],
+                "endpointQualified": item["out"],
+                "neighborEndpointQualified": item["in"],
+                "qualificationBasis": basis,
+                "neighborActiveScopes": context(neighbor_id)[1],
+            })
+        return own_q, own_scopes, links
 
     def _completed_job_manifest(self, db, job_id: str):
         row = db.execute("SELECT status,manifest_json FROM mei_artifact_jobs WHERE job_id=?", (job_id,)).fetchone()

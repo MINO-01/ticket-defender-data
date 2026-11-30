@@ -407,6 +407,48 @@ class MultiEventScoreBreakdown(BaseModel):
     quantity_reason: str | None = Field(default=None, alias="quantityReason", max_length=512)
 
 
+E2ResourceType = Literal["address_hash", "device_id_hash", "phone_hash", "refund_account_hash"]
+E2QualificationBasis = Literal["MULTI_TYPE_SHARED", "SINGLE_TYPE_VERIFIED_Q", "NOT_QUALIFIED"]
+
+
+class MultiEventResourceContinuityLink(BaseModel):
+    """한 후보 입장에서 본 E2 직접 이웃 후보 하나입니다.
+
+    `endpointQualified`가 참이면 이 후보가 이웃의 `P0` 회차를 자기 `R3`에 더합니다.
+    `neighborEndpointQualified`가 참이면 반대 방향, 즉 이웃이 이 후보의 `P0`를 더합니다.
+    자원 HMAC 값과 계정 참조는 담지 않고 공유 유형 이름만 담습니다.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    neighbor_candidate_id: str = Field(alias="neighborCandidateId", pattern=r"^multi-[a-f0-9]{64}$")
+    shared_resource_types: list[E2ResourceType] = Field(alias="sharedResourceTypes", min_length=1, max_length=4)
+    endpoint_qualified: bool = Field(alias="endpointQualified")
+    neighbor_endpoint_qualified: bool = Field(alias="neighborEndpointQualified")
+    qualification_basis: E2QualificationBasis = Field(alias="qualificationBasis")
+    neighbor_active_scopes: list[MultiEventLedgerScope] = Field(alias="neighborActiveScopes", min_length=1, max_length=500)
+
+    @model_validator(mode="after")
+    def validate_direction(self):
+        types = self.shared_resource_types
+        if len(types) != len(set(types)) or types != sorted(types):
+            raise PydanticCustomError("e2_link_types_invalid", "E2 shared resource types must be unique and sorted")
+        if not (self.endpoint_qualified or self.neighbor_endpoint_qualified):
+            raise PydanticCustomError("e2_link_unqualified", "An E2 link needs at least one qualified endpoint")
+        if len(types) >= 2:
+            # 두 유형 이상을 공유하면 사전등록상 두 endpoint가 모두 통과합니다.
+            if not (self.endpoint_qualified and self.neighbor_endpoint_qualified) or self.qualification_basis != "MULTI_TYPE_SHARED":
+                raise PydanticCustomError("e2_link_basis_invalid", "Multi-type E2 links qualify both endpoints")
+        else:
+            expected = "SINGLE_TYPE_VERIFIED_Q" if self.endpoint_qualified else "NOT_QUALIFIED"
+            if self.qualification_basis != expected:
+                raise PydanticCustomError("e2_link_basis_invalid", "Single-type E2 basis must follow the endpoint Q result")
+        keys = [scope.key for scope in self.neighbor_active_scopes]
+        if len(keys) != len(set(keys)):
+            raise PydanticCustomError("e2_link_scope_duplicate", "E2 neighbor scopes must be unique")
+        return self
+
+
 class MultiEventCandidateSummary(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -430,6 +472,42 @@ class MultiEventCandidateSummary(BaseModel):
     child_count: StrictInt = Field(default=0, alias="childCount", ge=0)
     family_score: float | None = Field(default=None, alias="familyScore", ge=0, le=1, allow_inf_nan=False)
     reasons: list["MultiEventEvidenceReason"] = Field(default_factory=list, max_length=10)
+    # E2 자격 판정에 쓴 이 후보의 검증 수량 Q와 P0 회차입니다. 점수 Q와 범위가 다를 수 있어 따로 보냅니다.
+    resource_continuity_verified_q: float | None = Field(
+        default=None, alias="resourceContinuityVerifiedQ", ge=0, le=1, allow_inf_nan=False,
+    )
+    resource_continuity_active_scopes: list[MultiEventLedgerScope] = Field(
+        default_factory=list, alias="resourceContinuityActiveScopes", max_length=500,
+    )
+    resource_continuity_links: list[MultiEventResourceContinuityLink] = Field(
+        default_factory=list, alias="resourceContinuityLinks", max_length=500,
+    )
+
+    @model_validator(mode="after")
+    def validate_resource_continuity_links(self):
+        links = self.resource_continuity_links
+        if not links:
+            # 이 계약 이전에 저장된 결과도 다시 읽을 수 있도록 링크 없는 RESOURCE_CONTINUITY는 여기서 거절하지 않습니다.
+            # Spring은 링크 없는 RESOURCE_CONTINUITY를 계약 오류로 처리합니다.
+            if self.resource_continuity_active_scopes or self.resource_continuity_verified_q is not None:
+                raise PydanticCustomError("e2_link_context_without_link", "E2 context requires at least one E2 link")
+            return self
+        if self.score_version != "score-v3-exp3-continuity":
+            raise PydanticCustomError("e2_link_score_version", "Only exp3 candidates carry E2 links")
+        if "RESOURCE_CONTINUITY" not in self.available_signals or not self.resource_continuity_active_scopes:
+            raise PydanticCustomError("e2_link_signal_missing", "E2 links require RESOURCE_CONTINUITY and P0 scopes")
+        neighbors = [link.neighbor_candidate_id for link in links]
+        if len(neighbors) != len(set(neighbors)) or neighbors != sorted(neighbors) or self.candidate_id in neighbors:
+            raise PydanticCustomError("e2_link_neighbor_invalid", "E2 neighbors must be unique, sorted and distinct")
+        keys = [scope.key for scope in self.resource_continuity_active_scopes]
+        if len(keys) != len(set(keys)):
+            raise PydanticCustomError("e2_link_scope_duplicate", "E2 P0 scopes must be unique")
+        q = self.resource_continuity_verified_q
+        q_passes = q is not None and q >= 0.95
+        for link in links:
+            if len(link.shared_resource_types) == 1 and link.endpoint_qualified != q_passes:
+                raise PydanticCustomError("e2_link_q_invalid", "Single-type E2 endpoint result must follow verified Q >= 0.95")
+        return self
 
     @model_validator(mode="after")
     def validate_exp2_candidate_scope_count(self):

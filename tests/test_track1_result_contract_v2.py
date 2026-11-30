@@ -270,3 +270,32 @@ class ScenarioSetRunTests(unittest.TestCase):
         self.assertEqual(hypotheses["H10"]["status"], "SUPPORTED")
         self.assertEqual(hypotheses["H11"]["status"], "NOT_SUPPORTED")
         self.assertEqual(hypotheses["H7"]["status"], "NOT_ASSESSABLE")
+
+    def test_scenario_bound_to_another_event_is_not_scored_in_this_set(self):
+        rows = [{"candidateId": "c1", "score": 0.5, "accounts": ["alias-cancel", "alias-rebook"]}]
+        manifests = []
+        for evaluation_round, evaluation_id in ((1, EVALUATION_ID), (2, EVALUATION_ID_2)):
+            paths = {model: write(self.root / f"{evaluation_round}-{model}.json",
+                                  contract_result(model, rows, evaluation_id, performance_events=SINGLE_EVENT))
+                     for model in MODELS}
+            manifests.append(freeze_exp3(evaluation_id=evaluation_id, evaluation_round=evaluation_round, v2_path=paths["v2"],
+                                         exp2_path=paths["exp2"], exp3_e1_path=paths["exp3_e1"],
+                                         exp3_e1_e2_path=paths["exp3_e1_e2"], exp3_path=paths["exp3"],
+                                         output_dir=self.root / "frozen"))
+        set_event = json.loads(Path(manifests[0]).parent.joinpath("exp3.json").read_text(encoding="utf-8"))["scope"]["ledgerScopes"][0]["sourceEventCode"]
+        roles = {"cancel": "UNKNOWN_CANCEL", "rebook": "UNKNOWN_REBOOK", "home": "NORMAL_HOME"}
+        truth = write(self.root / "truth.json", {"accountRoles": roles, "scenarioInputs": {
+            "H4": {"scenarioId": "home", "eventCode": "OTHER-EVENT", "accountIds": ["home"], "sameHomeIp": True,
+                   "minutesAfterSaleOpen": 60, "separateBookings": True},
+            "H10": {"scenarioId": "rebook", "eventCode": set_event,
+                    "accountPairs": [{"cancelAccountId": "cancel", "rebookAccountId": "rebook"}]},
+        }})
+        mapping = write(self.root / "map.json", {"candidateToTruthAccount": {
+            "alias-cancel": "cancel", "alias-rebook": "rebook", "alias-home": "home"}})
+        output = score_exp3(freeze_dir=self.root / "frozen", truth_path=truth, account_map_path=mapping,
+                            output_dir=self.root / "scores",
+                            expected_manifest_sha256s=[manifest_file_sha256(path) for path in manifests])
+        hypotheses = json.loads(output.read_text(encoding="utf-8"))["evaluations"]["1"]["hypotheses"]
+        self.assertEqual(hypotheses["H4"], {"status": "NOT_ASSESSABLE",
+                                            "reason": "the registered scenario event is outside this evaluation set"})
+        self.assertEqual(hypotheses["H10"]["status"], "SUPPORTED")

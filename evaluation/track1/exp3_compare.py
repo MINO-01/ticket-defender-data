@@ -674,6 +674,17 @@ def _scenario_hypotheses(
     if not isinstance(inputs, dict):
         raise ValueError("scenarioInputs must be an object when supplied")
     known = set(roles) - ambiguous
+    # 시나리오 입력의 선택값 eventCode는 사전 계획에서 그 시나리오가 일어나는 예매처 공연 코드입니다.
+    # 정답 하나로 두 세트를 채점하므로, 그 공연이 범위에 없는 세트에서는 판정하지 않습니다(정의와 분모는 그대로).
+    set_events = {item["sourceEventCode"] for item in runs["exp3"]["scope"]["ledgerScopes"]}
+    outside: dict[str, str] = {}
+    for key, value in list(inputs.items()):
+        if isinstance(value, dict) and "eventCode" in value:
+            if not isinstance(value["eventCode"], str) or not value["eventCode"].strip():
+                raise ValueError("scenario eventCode must be a non-empty supplier event code")
+            if value["eventCode"] not in set_events:
+                outside[key] = value["eventCode"]
+    inputs = {key: value for key, value in inputs.items() if key not in outside}
     mapped_truth_accounts = set(account_map.values())
     has_mapping = lambda accounts: set(accounts).issubset(mapped_truth_accounts)
     named_scalpers = {name.removeprefix("SCALPER_"): group for name, group in _truth_roles(truth)[0].items()}
@@ -691,6 +702,8 @@ def _scenario_hypotheses(
         "H12": not_assessable("frozen exp3 candidate-family display rows are absent"),
     }
 
+    for key in outside:
+        output[key] = not_assessable("the registered scenario event is outside this evaluation set")
     h3 = inputs.get("H3")
     if isinstance(h3, dict):
         required = ("scenarioId", "performanceId", "day", "performanceName", "roleSwap", "newBrowserProfile")

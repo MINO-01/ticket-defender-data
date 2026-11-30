@@ -323,7 +323,8 @@ class GraphService:
         exp3_selected = manifest.score_version == SCORE_VERSION_EXP3
         algorithm = f"gds-{version_record['version']}"
         if exp3_selected:
-            algorithm = f"{algorithm};{PROJECTION_VERSION_EXP3};{SCORE_VERSION_EXP3}"
+            # 실제 실행한 기능 단계의 projection을 기록합니다.
+            algorithm = f"{algorithm};{manifest.projection_version};{SCORE_VERSION_EXP3}"
         projected_total = await asyncio.to_thread(repository.prepare_projected_tokens, job_id)
         if projected_total > 5_000_000:
             raise GdsResourceExhausted("PROJECTED_EDGE_LIMIT_EXCEEDED")

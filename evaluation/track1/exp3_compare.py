@@ -638,12 +638,21 @@ def _scenario_candidates(candidates: list[dict[str, Any]], scenario_id: str) -> 
     return sorted(rows, key=lambda row: (-float(row["score"]), tuple(row["accounts"])))
 
 
-def _scenario_result(run: dict[str, Any], candidates: list[dict[str, Any]], scenario_id: str) -> list[dict[str, Any]] | None:
-    """Return rows for a completed scenario, including an empty result, or None if absent."""
+def _scenario_result(run: dict[str, Any], candidates: list[dict[str, Any]], scenario_id: str,
+                     allow_set_run: bool = True) -> list[dict[str, Any]] | None:
+    """Return rows for a completed scenario, including an empty result, or None if absent.
+
+    시나리오 태그(`scenarioId`, `completedScenarioIds`)가 전혀 없는 결과는 평가 세트 전체를 분석한 동결 run 하나입니다.
+    H3, H4, H6, H10, H11의 사전등록 정의는 그 세트 분석의 후보를 대상으로 하므로 동결 run의 전체 후보를 씁니다.
+    서로 다른 조건의 결과를 비교하는 H7처럼 세트 run 하나로 정의를 만족할 수 없는 경우에는 `allow_set_run=False`로 부릅니다.
+    """
     rows = _scenario_candidates(candidates, scenario_id)
     completed = run.get("completedScenarioIds", [])
     if rows or scenario_id in completed:
         return rows
+    tagged = "completedScenarioIds" in run or any(row.get("scenarioId") is not None for row in run.get("candidates", []))
+    if allow_set_run and not tagged:
+        return sorted(candidates, key=lambda row: (-float(row["score"]), tuple(row["accounts"])))
     return None
 
 
@@ -665,6 +674,17 @@ def _scenario_hypotheses(
     if not isinstance(inputs, dict):
         raise ValueError("scenarioInputs must be an object when supplied")
     known = set(roles) - ambiguous
+    # 시나리오 입력의 선택값 eventCode는 사전 계획에서 그 시나리오가 일어나는 예매처 공연 코드입니다.
+    # 정답 하나로 두 세트를 채점하므로, 그 공연이 범위에 없는 세트에서는 판정하지 않습니다(정의와 분모는 그대로).
+    set_events = {item["sourceEventCode"] for item in runs["exp3"]["scope"]["ledgerScopes"]}
+    outside: dict[str, str] = {}
+    for key, value in list(inputs.items()):
+        if isinstance(value, dict) and "eventCode" in value:
+            if not isinstance(value["eventCode"], str) or not value["eventCode"].strip():
+                raise ValueError("scenario eventCode must be a non-empty supplier event code")
+            if value["eventCode"] not in set_events:
+                outside[key] = value["eventCode"]
+    inputs = {key: value for key, value in inputs.items() if key not in outside}
     mapped_truth_accounts = set(account_map.values())
     has_mapping = lambda accounts: set(accounts).issubset(mapped_truth_accounts)
     named_scalpers = {name.removeprefix("SCALPER_"): group for name, group in _truth_roles(truth)[0].items()}
@@ -682,6 +702,8 @@ def _scenario_hypotheses(
         "H12": not_assessable("frozen exp3 candidate-family display rows are absent"),
     }
 
+    for key in outside:
+        output[key] = not_assessable("the registered scenario event is outside this evaluation set")
     h3 = inputs.get("H3")
     if isinstance(h3, dict):
         required = ("scenarioId", "performanceId", "day", "performanceName", "roleSwap", "newBrowserProfile")
@@ -704,10 +726,24 @@ def _scenario_hypotheses(
                     output["H3"] = not_assessable("completed day-three performance-B candidate results are missing")
                 else:
                     rows = [row for row in rows if h3["performanceId"] in row.get("performanceIds", [])]
-                    ranks = [_best_matching_rank(rows, named_scalpers[name], known) for name in ("G1", "G2", "G3")]
-                    family_ranks = [_best_matching_rank(rows, named_normals[name], known) for name in ("F1", "F2")]
-                    supported = all(rank is not None for rank in ranks + family_ranks) and max((rank for rank in ranks if rank is not None), default=0) < min((rank for rank in family_ranks if rank is not None), default=0)
-                    output["H3"] = {"status": "SUPPORTED" if supported else "NOT_SUPPORTED", "scalperBestRanks": ranks, "familyBestRanks": family_ranks}
+                    performance_accounts = {account for row in rows for account in row["accounts"]}
+                    comparison_groups = [
+                        (f"SCALPER_{name}", named_scalpers[name]) for name in ("G1", "G2", "G3")
+                    ] + [
+                        (f"NORMAL_{name}", named_normals[name]) for name in ("F1", "F2")
+                    ]
+                    absent_groups = [name for name, accounts in comparison_groups
+                                     if not (accounts & performance_accounts)]
+                    if absent_groups:
+                        output["H3"] = not_assessable(
+                            "required H1 comparison groups have no candidate representation on registered performance B: "
+                            + ", ".join(absent_groups)
+                        )
+                    else:
+                        ranks = [_best_matching_rank(rows, named_scalpers[name], known) for name in ("G1", "G2", "G3")]
+                        family_ranks = [_best_matching_rank(rows, named_normals[name], known) for name in ("F1", "F2")]
+                        supported = all(rank is not None for rank in ranks + family_ranks) and max((rank for rank in ranks if rank is not None), default=0) < min((rank for rank in family_ranks if rank is not None), default=0)
+                        output["H3"] = {"status": "SUPPORTED" if supported else "NOT_SUPPORTED", "scalperBestRanks": ranks, "familyBestRanks": family_ranks}
             elif not valid_groups:
                 output["H3"] = not_assessable("registered G1-G3 or F1-F2 truth role groups are missing")
             else:
@@ -788,8 +824,9 @@ def _scenario_hypotheses(
             if not has_mapping(group["accountIds"]):
                 missing_group_results = True
                 continue
-            concentrated = _scenario_result(runs["exp2"], mapped["exp2"], group["concentratedScenarioId"])
-            dispersed = _scenario_result(runs["exp2"], mapped["exp2"], group["dispersedScenarioId"])
+            # H7은 집중과 분산 두 조건의 서로 다른 결과가 필요하므로 세트 run 하나로 대체하지 않습니다.
+            concentrated = _scenario_result(runs["exp2"], mapped["exp2"], group["concentratedScenarioId"], allow_set_run=False)
+            dispersed = _scenario_result(runs["exp2"], mapped["exp2"], group["dispersedScenarioId"], allow_set_run=False)
             if concentrated is not None and dispersed is not None:
                 concentrated_rank = _best_matching_rank(concentrated, set(group["accountIds"]), known)
                 dispersed_rank = _best_matching_rank(dispersed, set(group["accountIds"]), known)

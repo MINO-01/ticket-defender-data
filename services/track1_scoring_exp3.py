@@ -19,6 +19,14 @@ from services.track1_scoring_exp2 import Exp2Account, Exp2Graph, QuantityContext
 
 SCORE_VERSION_EXP3 = "score-v3-exp3-continuity"
 PROJECTION_VERSION_EXP3 = "projection-v3-exp3-continuity-ipwindow-2offset"
+# 보충 사전등록 1절: exp3 기능 단계별 projection. E1, E1_E2는 exp2와 같은 구매 시각 0초 IP 창을 쓴다.
+PROJECTION_VERSION_EXP3_E1 = "projection-v3-exp3-e1-ipwindow-purchase-0offset"
+PROJECTION_VERSION_EXP3_E1_E2 = "projection-v3-exp3-e1-e2-ipwindow-purchase-0offset"
+EXP3_STAGE_PROJECTIONS = {
+    "E1": PROJECTION_VERSION_EXP3_E1,
+    "E1_E2": PROJECTION_VERSION_EXP3_E1_E2,
+    "E1_E2_E3": PROJECTION_VERSION_EXP3,
+}
 E1_WINDOW_SECONDS = 90
 E1_SINGLE_RELIABILITY = 0.30
 E1_REPEAT_RELIABILITY = 0.70

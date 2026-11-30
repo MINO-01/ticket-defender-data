@@ -32,7 +32,16 @@ ArtifactScoreVersion = Literal[
 ArtifactProjectionVersion = Literal[
     "projection-v2.2-exp2-ipwindow-softhub",
     "projection-v3-exp3-continuity-ipwindow-2offset",
+    "projection-v3-exp3-e1-ipwindow-purchase-0offset",
+    "projection-v3-exp3-e1-e2-ipwindow-purchase-0offset",
 ]
+# 보충 사전등록 1절: exp3 기능 단계와 projection의 고정 대응
+EXP3_STAGE_PROJECTIONS = {
+    "E1": "projection-v3-exp3-e1-ipwindow-purchase-0offset",
+    "E1_E2": "projection-v3-exp3-e1-e2-ipwindow-purchase-0offset",
+    "E1_E2_E3": "projection-v3-exp3-continuity-ipwindow-2offset",
+}
+Exp3FeatureStage = Literal["E1", "E1_E2", "E1_E2_E3"]
 RETIRED_SCORE_VERSIONS = frozenset({"score-v2-exp2-multi-event-recurrence"})
 # 저장된 작업 manifest를 다시 읽을 때만 퇴역 점수 버전을 허용하는 검증 context 키입니다.
 STORED_CONTEXT = {"allowStoredRetiredScoreVersion": True}
@@ -313,6 +322,14 @@ class MultiEventArtifactManifest(BaseModel):
     exp3_quantity_evidence_artifact: Exp3QuantityEvidenceArtifactRef | None = Field(
         default=None, alias="exp3QuantityEvidenceArtifact"
     )
+    # exp3 기능 단계. 생략하면 기존 전체 exp3(E1_E2_E3)입니다. exp2에는 보내지 않습니다.
+    feature_stage: Exp3FeatureStage | None = Field(default=None, alias="featureStage")
+
+    @property
+    def exp3_stage(self) -> str | None:
+        if self.score_version != "score-v3-exp3-continuity":
+            return None
+        return self.feature_stage or "E1_E2_E3"
 
     @model_validator(mode="after")
     def validate_manifest(self, info: ValidationInfo):
@@ -335,8 +352,11 @@ class MultiEventArtifactManifest(BaseModel):
         exp3_selected = self.score_version == "score-v3-exp3-continuity"
         if exp3_selected and self.input_format_version != "multi-event-exp3-evidence-ndjson-v1":
             raise PydanticCustomError("INVALID_EXP3_SCORE_INPUT_BINDING", "exp3 score requires the explicit exp3 evidence input format")
-        if exp3_selected != (self.projection_version == "projection-v3-exp3-continuity-ipwindow-2offset"):
-            raise PydanticCustomError("INVALID_EXP3_PROJECTION_BINDING", "exp3 score requires its preregistered graph projection")
+        if exp3_selected:
+            if self.projection_version != EXP3_STAGE_PROJECTIONS[self.feature_stage or "E1_E2_E3"]:
+                raise PydanticCustomError("INVALID_EXP3_PROJECTION_BINDING", "exp3 feature stage requires its registered graph projection")
+        elif self.feature_stage is not None or self.projection_version in EXP3_STAGE_PROJECTIONS.values():
+            raise PydanticCustomError("INVALID_EXP3_PROJECTION_BINDING", "exp2 analysis cannot use exp3 feature stages")
         scope_keys = [scope.key for scope in self.ledger_scopes]
         if len(scope_keys) != len(set(scope_keys)):
             raise PydanticCustomError("duplicate_ledger_scope", "Ledger scopes must be unique")

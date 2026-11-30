@@ -646,8 +646,11 @@ class MultiEventArtifactJobRepository:
         """Materialize preregistered reservedAt windows and directional E1 relations."""
         if manifest.score_version != SCORE_VERSION_EXP3:
             return
+        # E3(예약 시각 두 창)는 전체 exp3 단계에서만 적용합니다. E1, E1_E2는 원장 수신 때 만든 exp2 IP 창을 그대로 씁니다.
+        apply_e3 = manifest.exp3_stage == "E1_E2_E3"
         with _connect(self.path) as db:
-            db.execute("DELETE FROM mei_artifact_token_owners WHERE job_id=? AND signal LIKE 'ip_window:%'", (job_id,))
+            if apply_e3:
+                db.execute("DELETE FROM mei_artifact_token_owners WHERE job_id=? AND signal LIKE 'ip_window:%'", (job_id,))
             db.execute("DELETE FROM mei_artifact_exp3_ip_window_staging WHERE job_id=?", (job_id,))
             observations = db.execute("""
                 SELECT i.scope_id,i.account_id,i.ip_hmac,i.network_type,r.reserved_at,s.event_id,s.performance_id
@@ -655,9 +658,9 @@ class MultiEventArtifactJobRepository:
                 JOIN mei_artifact_rows r ON r.job_id=i.job_id AND r.scope_id=i.scope_id
                   AND r.row_ordinal=i.row_ordinal AND r.account_id=i.account_id
                 JOIN mei_artifact_scopes s ON s.job_id=i.job_id AND s.scope_id=i.scope_id
-                WHERE i.job_id=? AND r.reserved_at IS NOT NULL
+                WHERE i.job_id=? AND r.reserved_at IS NOT NULL AND ?
                 ORDER BY i.scope_id,i.row_ordinal,i.ip_hmac
-            """, (job_id,))
+            """, (job_id, 1 if apply_e3 else 0))
             for row in observations:
                 reserved_at = datetime.fromisoformat(row["reserved_at"])
                 analysis_scope = f"{row['event_id']}|{row['performance_id']}"
@@ -1179,7 +1182,7 @@ class MultiEventArtifactJobRepository:
             if manifest.score_version == SCORE_VERSION_EXP3:
                 self._build_exp3_e1_candidates(db, job_id, manifest, budget)
                 e2_recurrences, e2_resource_available, e2_connected = self._build_exp3_e2_recurrences(
-                    db, job_id, manifest, scope_by_id,
+                    db, job_id, manifest, scope_by_id, e2_enabled=manifest.exp3_stage != "E1",
                 )
             else:
                 e2_recurrences, e2_resource_available, e2_connected = {}, set(), set()
@@ -1374,7 +1377,7 @@ class MultiEventArtifactJobRepository:
                       accounts[1], accounts[0])).rowcount
             self._charge_evidence(db, job_id, candidate_id, inserted, budget)
 
-    def _build_exp3_e2_recurrences(self, db, job_id: str, manifest, scope_by_id):
+    def _build_exp3_e2_recurrences(self, db, job_id: str, manifest, scope_by_id, e2_enabled: bool = True):
         """Use only source-timestamped device observations within the approved 90-day window."""
         candidate_rows = db.execute(
             "SELECT candidate_id FROM mei_artifact_candidates WHERE job_id=? ORDER BY candidate_id",
@@ -1514,7 +1517,8 @@ class MultiEventArtifactJobRepository:
             if count:
                 scope_account_counts[scope] = count
 
-        shared = shared_e2_resource_types(candidates, members_by_candidate, observations, scope_account_counts)
+        # E1 단계는 E2를 적용하지 않으므로 P2가 공집합이고 링크를 만들지 않습니다(P0와 R3는 그대로 계산).
+        shared = shared_e2_resource_types(candidates, members_by_candidate, observations, scope_account_counts) if e2_enabled else {}
         neighbors = qualified_e2_neighbors(candidates, shared)
         recurrences = {
             candidate.candidate_id: recurrence_r3(candidate.candidate_id, candidates, neighbors)
@@ -1523,7 +1527,7 @@ class MultiEventArtifactJobRepository:
         available_accounts = {account for _scope, account in available_accounts_by_scope}
         available_candidates = {
             candidate.candidate_id for candidate in candidates
-            if members_by_candidate[candidate.candidate_id].intersection(available_accounts)
+            if not e2_enabled or members_by_candidate[candidate.candidate_id].intersection(available_accounts)
         }
         connected_candidates: set[str] = set()
         for (left_id, right_id), resource_types in sorted(shared.items()):

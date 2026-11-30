@@ -508,7 +508,8 @@ def shared_e2_resource_types(
             observation.account_hmac,
         )
 
-    candidates_by_token: dict[tuple[str, str, str, str], set[str]] = defaultdict(set)
+    # 사전등록 E2: 서로 다른 event의 후보 사이에서만 공유 자원을 인정하므로 관측 event를 함께 보존합니다.
+    candidates_by_token: dict[tuple[str, str, str, str], set[tuple[str, str]]] = defaultdict(set)
     for observation in eligible:
         scope = observation.scope
         if observation.resource_type in E2_HARD_HUB_LIMITS:
@@ -527,13 +528,21 @@ def shared_e2_resource_types(
             if scope not in candidate.active_scopes:
                 continue
             if observation.account_hmac in accounts:
-                candidates_by_token[token_key].add(candidate_id)
+                candidates_by_token[token_key].add((candidate_id, scope.event_id))
 
     shared: dict[tuple[str, str], set[str]] = defaultdict(set)
-    for (_, _, resource_type, _), candidate_ids in candidates_by_token.items():
-        ordered = sorted(candidate_ids)
+    for (_, _, resource_type, _), owners in candidates_by_token.items():
+        events_by_candidate: dict[str, set[str]] = defaultdict(set)
+        for candidate_id, event_id in owners:
+            events_by_candidate[candidate_id].add(event_id)
+        ordered = sorted(events_by_candidate)
         for left_index, left_id in enumerate(ordered):
             for right_id in ordered[left_index + 1:]:
+                # 같은 자원 값이 두 후보에서 서로 다른 event 관측으로 이어질 때만 인정합니다.
+                if not any(left_event != right_event
+                           for left_event in events_by_candidate[left_id]
+                           for right_event in events_by_candidate[right_id]):
+                    continue
                 left, right = by_id[left_id], by_id[right_id]
                 if (left.analysis_run_id, left.tenant_id, left.source_system) != (
                     right.analysis_run_id, right.tenant_id, right.source_system,

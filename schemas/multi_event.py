@@ -472,7 +472,8 @@ class MultiEventCandidateSummary(BaseModel):
     child_count: StrictInt = Field(default=0, alias="childCount", ge=0)
     family_score: float | None = Field(default=None, alias="familyScore", ge=0, le=1, allow_inf_nan=False)
     reasons: list["MultiEventEvidenceReason"] = Field(default_factory=list, max_length=10)
-    # E2 자격 판정에 쓴 이 후보의 검증 수량 Q와 P0 회차입니다. 점수 Q와 범위가 다를 수 있어 따로 보냅니다.
+    # exp3 후보의 P0 회차와 E2 자격 판정에 쓴 검증 수량 Q입니다. 점수 Q와 범위가 다를 수 있어 따로 보냅니다.
+    # P0는 E2 링크가 없는 exp3 후보도 R3 재검증을 위해 보냅니다.
     resource_continuity_verified_q: float | None = Field(
         default=None, alias="resourceContinuityVerifiedQ", ge=0, le=1, allow_inf_nan=False,
     )
@@ -486,22 +487,21 @@ class MultiEventCandidateSummary(BaseModel):
     @model_validator(mode="after")
     def validate_resource_continuity_links(self):
         links = self.resource_continuity_links
+        exp3 = self.score_version == "score-v3-exp3-continuity"
+        if not exp3 and (links or self.resource_continuity_active_scopes or self.resource_continuity_verified_q is not None):
+            raise PydanticCustomError("e2_link_score_version", "Only exp3 candidates carry P0 and E2 links")
+        keys = [scope.key for scope in self.resource_continuity_active_scopes]
+        if len(keys) != len(set(keys)):
+            raise PydanticCustomError("e2_link_scope_duplicate", "E2 P0 scopes must be unique")
         if not links:
             # 이 계약 이전에 저장된 결과도 다시 읽을 수 있도록 링크 없는 RESOURCE_CONTINUITY는 여기서 거절하지 않습니다.
             # Spring은 링크 없는 RESOURCE_CONTINUITY를 계약 오류로 처리합니다.
-            if self.resource_continuity_active_scopes or self.resource_continuity_verified_q is not None:
-                raise PydanticCustomError("e2_link_context_without_link", "E2 context requires at least one E2 link")
             return self
-        if self.score_version != "score-v3-exp3-continuity":
-            raise PydanticCustomError("e2_link_score_version", "Only exp3 candidates carry E2 links")
         if "RESOURCE_CONTINUITY" not in self.available_signals or not self.resource_continuity_active_scopes:
             raise PydanticCustomError("e2_link_signal_missing", "E2 links require RESOURCE_CONTINUITY and P0 scopes")
         neighbors = [link.neighbor_candidate_id for link in links]
         if len(neighbors) != len(set(neighbors)) or neighbors != sorted(neighbors) or self.candidate_id in neighbors:
             raise PydanticCustomError("e2_link_neighbor_invalid", "E2 neighbors must be unique, sorted and distinct")
-        keys = [scope.key for scope in self.resource_continuity_active_scopes]
-        if len(keys) != len(set(keys)):
-            raise PydanticCustomError("e2_link_scope_duplicate", "E2 P0 scopes must be unique")
         q = self.resource_continuity_verified_q
         q_passes = q is not None and q >= 0.95
         for link in links:

@@ -1343,3 +1343,98 @@ def test_e2_link_schema_rejects_inconsistent_direction_and_basis():
     ):
         with pytest.raises(ValidationError):
             MultiEventResourceContinuityLink.model_validate({**base, **change})
+
+
+def _resource_signals(device, refund, observed="2025-12-20T00:00:00Z"):
+    """승인 보유기간 안의 기기와 환불계좌 관측(합성 가명 값)입니다."""
+    return {
+        "deviceIdHash": _hash(device), "deviceObservedAt": observed,
+        "refundAccountHash": _hash(refund), "refundAccountObservedAt": observed,
+        "refundAccountRetentionApprovalId": str(uuid4()),
+        "refundAccountRetentionPolicyVersion": "provider-policy-v2",
+        "refundAccountRetentionDays": 30,
+        "refundAccountRetentionEffectiveFrom": "2025-12-01T00:00:00Z",
+        "refundAccountRetentionApprovedAt": "2025-12-01T00:00:00Z",
+    }
+
+
+def test_s11_p0_uses_all_active_scopes_and_e2_needs_cross_event_sharing(tmp_path):
+    # 회차 0, 1은 같은 공연(event-a), 회차 2는 다른 공연(event-b)입니다.
+    scopes = _scopes_for(["event-a", "event-a", "event-b"])
+    rows = [
+        # X: 계정 a, b는 회차 0에서 관계 하나(E1)를 가진다. a는 근거 회차 밖인 회차 1에서도 구매한다.
+        _ticket(scopes[0], "a", 1, 1, **_resource_signals("7", "9")),
+        _ticket(scopes[0], "b", 2, 2),
+        _ticket(scopes[1], "a", 3, 3, **_resource_signals("8", "6")),
+        # Y: 다른 공연(event-b)에서 X와 기기, 환불계좌 두 유형을 공유한다.
+        _ticket(scopes[2], "c", 4, 4, **_resource_signals("7", "9")),
+        _ticket(scopes[2], "d", 5, 5),
+        # Z: 같은 공연의 다른 회차(회차 1)에서만 X와 두 유형을 공유한다.
+        _ticket(scopes[1], "e", 6, 6, **_resource_signals("8", "6")),
+        _ticket(scopes[1], "f", 7, 7),
+    ]
+    main_raw, base_manifest = _artifact(scopes, rows)
+    _sidecar, exp3_base = _exp3_quantity_sidecar(base_manifest)
+    payload = exp3_base.model_dump(by_alias=True, mode="json")
+    payload["scoreVersion"] = "score-v3-exp3-continuity"
+    payload["projectionVersion"] = "projection-v3-exp3-continuity-ipwindow-2offset"
+    manifest = MultiEventArtifactManifest.model_validate(payload)
+    repository = MultiEventArtifactJobRepository(tmp_path / "s11.sqlite")
+    accepted = repository.create("s11", manifest)
+    assert repository.start(accepted.job_id)
+    repository.ingest(accepted.job_id, [main_raw], manifest)
+    scope_by_id = {index: scope for index, scope in enumerate(manifest.ledger_scopes)}
+    ids = {"X": "multi-" + "a" * 64, "Y": "multi-" + "b" * 64, "Z": "multi-" + "c" * 64}
+    members = {"X": ("a", "b"), "Y": ("c", "d"), "Z": ("e", "f")}
+    relation_scope = {"X": 0, "Y": 2, "Z": 1}
+    with sqlite3.connect(repository.path) as db:
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA foreign_keys=ON")
+        for name, candidate_id in ids.items():
+            db.execute("""
+                INSERT INTO mei_artifact_candidates(job_id,candidate_id,priority_band,score,distinct_account_count,
+                  distinct_event_count,distinct_performance_count,verified_relationship_count,summary_json)
+                VALUES(?,?,'LOW',0,2,1,1,0,'{}')
+            """, (accepted.job_id, candidate_id))
+            db.executemany(
+                "INSERT INTO mei_artifact_candidate_members(job_id,candidate_id,account_id) VALUES(?,?,?)",
+                [(accepted.job_id, candidate_id, _hash(account)) for account in members[name]],
+            )
+            # 관계 행은 회차 하나의 E1 관계 하나뿐이다(이전 구현은 이런 후보를 E2 판정에서 뺐다).
+            first, second = members[name]
+            db.execute("""
+                INSERT INTO mei_artifact_candidate_e1(job_id,candidate_id,scope_id,cancelled_by_account,reserved_by_account)
+                VALUES(?,?,?,?,?)
+            """, (accepted.job_id, candidate_id, relation_scope[name], _hash(second), _hash(first)))
+        # 취소 기록만 있는 회차는 P0에 들어가지 않는다(Y 구성원 d의 회차 0 취소).
+        db.execute("""
+            INSERT INTO mei_artifact_cancelled_tickets(job_id,scope_id,row_ordinal,account_hmac,ticket_hmac,
+              supplier_namespace,hmac_key_version,source_version,cancelled_at)
+            VALUES(?,0,99,?,?,?,?,?,?)
+        """, (accepted.job_id, _hash("d"), _hash("5"), manifest.supplier_namespace,
+              manifest.hmac_key_version, "source-v1", "2025-12-30T00:00:00+00:00"))
+
+        recurrences, _available, connected = repository._build_exp3_e2_recurrences(
+            db, accepted.job_id, manifest, scope_by_id,
+        )
+        links = {(row["source_candidate_id"], row["target_candidate_id"]): json.loads(row["resource_types_json"])
+                 for row in db.execute(
+                     "SELECT * FROM mei_artifact_exp3_e2_candidate_links WHERE job_id=?", (accepted.job_id,))}
+        _, x_p0, x_links = repository._candidate_e2_links(db, accepted.job_id, ids["X"], scope_by_id)
+        _, y_p0, _ = repository._candidate_e2_links(db, accepted.job_id, ids["Y"], scope_by_id)
+
+    # X-Y: 서로 다른 공연 사이 두 유형 공유로 양방향 직접 링크. X-Z: 같은 공연 회차 사이라 링크 없음.
+    assert links == {
+        (ids["X"], ids["Y"]): ["device_id_hash", "refund_account_hash"],
+        (ids["Y"], ids["X"]): ["device_id_hash", "refund_account_hash"],
+    }
+    assert connected == {ids["X"], ids["Y"]}
+    assert [link["neighborCandidateId"] for link in x_links] == [ids["Y"]]
+    # P0(X)는 근거 회차 0과 근거 밖 구매 회차 1. P2(X)=P0(Y)=회차 2. R3(X)=(3-1)/3.
+    assert {scope.performance_id for scope in x_p0} == {scope_by_id[0].performance_id, scope_by_id[1].performance_id}
+    assert recurrences[ids["X"]] == pytest.approx(2 / 3)
+    # P0(Y)는 ACTIVE 회차 2뿐이며 취소 전용 회차 0은 들어가지 않는다. P2(Y)=P0(X)이므로 합집합 3회차, R3(Y)=2/3.
+    assert {scope.performance_id for scope in y_p0} == {scope_by_id[2].performance_id}
+    assert recurrences[ids["Y"]] == pytest.approx(2 / 3)
+    # Z: 링크 없음, P0=회차 1 하나, R3=0.
+    assert recurrences[ids["Z"]] == pytest.approx(0.0)

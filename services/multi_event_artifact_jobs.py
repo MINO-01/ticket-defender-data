@@ -1396,21 +1396,7 @@ class MultiEventArtifactJobRepository:
 
         for candidate_row in candidate_rows:
             candidate_id = candidate_row["candidate_id"]
-            relation_count = db.execute("""
-                SELECT count(*) FROM (
-                  SELECT DISTINCT g.signal,g.scope_id FROM mei_artifact_candidate_evidence ce
-                  JOIN mei_artifact_evidence_groups g
-                    ON g.job_id=ce.job_id AND g.group_id=ce.group_id
-                  WHERE ce.job_id=? AND ce.candidate_id=?
-                  UNION
-                  SELECT ?,scope_id FROM mei_artifact_candidate_cocluster WHERE job_id=? AND candidate_id=?
-                  UNION
-                  SELECT 'REBOOK_CHAIN',scope_id FROM mei_artifact_candidate_e1 WHERE job_id=? AND candidate_id=?
-                )
-            """, (job_id, candidate_id, STABLE_ACCOUNT_COCLUSTER, job_id, candidate_id,
-                  job_id, candidate_id)).fetchone()[0]
-            if relation_count < 2:
-                continue
+            # 사전등록 P0, E2 판정 대상은 모든 exp3 후보다. 관계 행 수로 후보를 거르지 않는다.
             accounts = {row["account_id"] for row in db.execute(
                 "SELECT account_id FROM mei_artifact_candidate_members WHERE job_id=? AND candidate_id=?",
                 (job_id, candidate_id),
@@ -2054,17 +2040,21 @@ class MultiEventArtifactJobRepository:
                 member_accounts, e1_relations, tenant_id=manifest.tenant_id,
                 source_system=manifest.supplier_namespace,
             )
-            active_performance_count = db.execute("""
-                SELECT count(DISTINCT s.performance_id)
-                FROM mei_artifact_candidate_scopes cs
-                JOIN mei_artifact_scopes s ON s.job_id=cs.job_id AND s.scope_id=cs.scope_id
-                JOIN mei_artifact_rows r ON r.job_id=cs.job_id AND r.scope_id=cs.scope_id
-                JOIN mei_artifact_candidate_members cm
-                  ON cm.job_id=r.job_id AND cm.candidate_id=cs.candidate_id AND cm.account_id=r.account_id
-                WHERE cs.job_id=? AND cs.candidate_id=?
-            """, (job_id, candidate_id)).fetchone()[0]
-            recurrence = (min(max((active_performance_count - 1) / 3.0, 0.0), 1.0)
-                          if e2_recurrence is None else e2_recurrence)
+            # 사전등록 R3: 모든 exp3 후보의 R은 P0 union P2로 계산하며 E2 단계에서 함께 구한다.
+            # E2 단계 결과가 없으면 P2 없이 P0(선택 범위 전체의 ACTIVE 보유 회차)만으로 계산합니다.
+            if e2_recurrence is None:
+                p0_count = db.execute("""
+                    SELECT count(*) FROM (
+                      SELECT DISTINCT s.event_id,s.performance_id
+                      FROM mei_artifact_rows r
+                      JOIN mei_artifact_scopes s ON s.job_id=r.job_id AND s.scope_id=r.scope_id
+                      JOIN mei_artifact_candidate_members cm
+                        ON cm.job_id=r.job_id AND cm.candidate_id=? AND cm.account_id=r.account_id
+                      WHERE r.job_id=?
+                    )
+                """, (candidate_id, job_id)).fetchone()[0]
+                e2_recurrence = 0.0 if p0_count == 0 else min((p0_count - 1) / 3.0, 1.0)
+            recurrence = e2_recurrence
             score = score_exp3(member_count, base_score.link, e1, quantity, recurrence)
             priority_band = priority_band_exp3(score.score)
             available_signals = set(base_score.available_signals)
@@ -2171,7 +2161,7 @@ class MultiEventArtifactJobRepository:
 
     @staticmethod
     def _candidate_e2_links(db, job_id: str, candidate_id: str, scope_by_id):
-        """후보 하나의 E2 직접 이웃을 방향별 자격과 함께 돌려줍니다.
+        """후보 하나의 E2 자격 Q, P0 회차, 직접 이웃을 방향별 자격과 함께 돌려줍니다.
 
         링크 표에는 자격을 통과한 방향(source가 target의 P0를 더함)만 있습니다. 후보를 합치거나
         이웃의 이웃으로 전이하지 않으며, 자원 HMAC 값은 응답에 넣지 않습니다.
@@ -2182,19 +2172,20 @@ class MultiEventArtifactJobRepository:
             WHERE job_id=? AND (source_candidate_id=? OR target_candidate_id=?)
             ORDER BY source_candidate_id,target_candidate_id
         """, (job_id, candidate_id, candidate_id)).fetchall()
-        if not rows:
-            return None, [], []
 
-        def context(target_id: str):
+        def context(target_id: str, allow_empty: bool = False):
             row = db.execute("""
                 SELECT verified_q,active_scope_ids_json FROM mei_artifact_exp3_e2_candidate_context
                 WHERE job_id=? AND candidate_id=?
             """, (job_id, target_id)).fetchone()
             if row is None:
+                # E2 단계를 거치지 않은 후보(단위 시험의 직접 호출)는 링크가 없을 때만 P0 문맥 없이 둡니다.
+                if allow_empty:
+                    return None, []
                 raise RuntimeError("MULTI_EVENT_E2_CONTEXT_MISSING")
             scopes = sorted((_public_scope(scope_by_id[index]) for index in json.loads(row["active_scope_ids_json"])),
                             key=lambda item: item.key)
-            if not scopes:
+            if not scopes and not allow_empty:
                 raise RuntimeError("MULTI_EVENT_E2_CONTEXT_MISSING")
             return row["verified_q"], scopes
 
@@ -2207,7 +2198,8 @@ class MultiEventArtifactJobRepository:
             if item["types"] != types:
                 raise RuntimeError("MULTI_EVENT_E2_LINK_TYPES_MISMATCH")
             item["out" if outgoing else "in"] = True
-        own_q, own_scopes = context(candidate_id)
+        # P0가 비면 R3=0이고 E2 이웃도 될 수 없다(P0 공집합 후보는 공유 자원 관측이 없다).
+        own_q, own_scopes = context(candidate_id, allow_empty=not rows)
         links = []
         for neighbor_id in sorted(by_neighbor):
             item = by_neighbor[neighbor_id]

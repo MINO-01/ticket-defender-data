@@ -227,3 +227,46 @@ class ResultContractV2Tests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ScenarioSetRunTests(unittest.TestCase):
+    """시나리오 태그 없는 동결 세트 run으로 H4, H10, H11은 판정하고 H7은 판정 불가로 남기는지 확인합니다."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def test_untagged_set_run_scores_set_level_scenarios_but_not_h7(self):
+        rows = [{"candidateId": "c1", "score": 0.5, "accounts": ["alias-cancel", "alias-rebook"]},
+                {"candidateId": "c2", "score": 0.45, "accounts": ["alias-ip-a", "alias-ip-b"]}]
+        manifests = []
+        for evaluation_round, evaluation_id in ((1, EVALUATION_ID), (2, EVALUATION_ID_2)):
+            paths = {model: write(self.root / f"{evaluation_round}-{model}.json",
+                                  contract_result(model, rows, evaluation_id, performance_events=SINGLE_EVENT))
+                     for model in MODELS}
+            manifests.append(freeze_exp3(evaluation_id=evaluation_id, evaluation_round=evaluation_round, v2_path=paths["v2"],
+                                         exp2_path=paths["exp2"], exp3_e1_path=paths["exp3_e1"],
+                                         exp3_e1_e2_path=paths["exp3_e1_e2"], exp3_path=paths["exp3"],
+                                         output_dir=self.root / "frozen"))
+        roles = {"cancel": "UNKNOWN_CANCEL", "rebook": "UNKNOWN_REBOOK", "ip-a": "SCALPER_IP", "ip-b": "SCALPER_IP",
+                 "home": "NORMAL_HOME", "s7": "SCALPER_H7", "s7b": "SCALPER_H7"}
+        truth = write(self.root / "truth.json", {"accountRoles": roles, "scenarioInputs": {
+            "H4": {"scenarioId": "home", "accountIds": ["home"], "sameHomeIp": True, "minutesAfterSaleOpen": 60, "separateBookings": True},
+            "H7": {"groups": [{"accountIds": ["s7", "s7b"], "concentratedScenarioId": "c", "dispersedScenarioId": "d"}]},
+            "H10": {"scenarioId": "rebook", "accountPairs": [{"cancelAccountId": "cancel", "rebookAccountId": "rebook"}]},
+            "H11": {"scenarioId": "ip-boundary", "groups": [["ip-a", "ip-b"]]},
+        }})
+        mapping = write(self.root / "map.json", {"candidateToTruthAccount": {
+            "alias-cancel": "cancel", "alias-rebook": "rebook", "alias-ip-a": "ip-a", "alias-ip-b": "ip-b",
+            "alias-home": "home", "alias-s7": "s7", "alias-s7b": "s7b"}})
+        output = score_exp3(freeze_dir=self.root / "frozen", truth_path=truth, account_map_path=mapping,
+                            output_dir=self.root / "scores",
+                            expected_manifest_sha256s=[manifest_file_sha256(path) for path in manifests])
+        hypotheses = json.loads(output.read_text(encoding="utf-8"))["evaluations"]["1"]["hypotheses"]
+        self.assertEqual(hypotheses["H4"], {"status": "SUPPORTED", "selectedNormalAccountCount": 0})
+        self.assertEqual(hypotheses["H10"]["status"], "SUPPORTED")
+        self.assertEqual(hypotheses["H11"]["status"], "NOT_SUPPORTED")
+        self.assertEqual(hypotheses["H7"]["status"], "NOT_ASSESSABLE")

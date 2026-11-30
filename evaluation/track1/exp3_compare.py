@@ -638,12 +638,21 @@ def _scenario_candidates(candidates: list[dict[str, Any]], scenario_id: str) -> 
     return sorted(rows, key=lambda row: (-float(row["score"]), tuple(row["accounts"])))
 
 
-def _scenario_result(run: dict[str, Any], candidates: list[dict[str, Any]], scenario_id: str) -> list[dict[str, Any]] | None:
-    """Return rows for a completed scenario, including an empty result, or None if absent."""
+def _scenario_result(run: dict[str, Any], candidates: list[dict[str, Any]], scenario_id: str,
+                     allow_set_run: bool = True) -> list[dict[str, Any]] | None:
+    """Return rows for a completed scenario, including an empty result, or None if absent.
+
+    시나리오 태그(`scenarioId`, `completedScenarioIds`)가 전혀 없는 결과는 평가 세트 전체를 분석한 동결 run 하나입니다.
+    H3, H4, H6, H10, H11의 사전등록 정의는 그 세트 분석의 후보를 대상으로 하므로 동결 run의 전체 후보를 씁니다.
+    서로 다른 조건의 결과를 비교하는 H7처럼 세트 run 하나로 정의를 만족할 수 없는 경우에는 `allow_set_run=False`로 부릅니다.
+    """
     rows = _scenario_candidates(candidates, scenario_id)
     completed = run.get("completedScenarioIds", [])
     if rows or scenario_id in completed:
         return rows
+    tagged = "completedScenarioIds" in run or any(row.get("scenarioId") is not None for row in run.get("candidates", []))
+    if allow_set_run and not tagged:
+        return sorted(candidates, key=lambda row: (-float(row["score"]), tuple(row["accounts"])))
     return None
 
 
@@ -788,8 +797,9 @@ def _scenario_hypotheses(
             if not has_mapping(group["accountIds"]):
                 missing_group_results = True
                 continue
-            concentrated = _scenario_result(runs["exp2"], mapped["exp2"], group["concentratedScenarioId"])
-            dispersed = _scenario_result(runs["exp2"], mapped["exp2"], group["dispersedScenarioId"])
+            # H7은 집중과 분산 두 조건의 서로 다른 결과가 필요하므로 세트 run 하나로 대체하지 않습니다.
+            concentrated = _scenario_result(runs["exp2"], mapped["exp2"], group["concentratedScenarioId"], allow_set_run=False)
+            dispersed = _scenario_result(runs["exp2"], mapped["exp2"], group["dispersedScenarioId"], allow_set_run=False)
             if concentrated is not None and dispersed is not None:
                 concentrated_rank = _best_matching_rank(concentrated, set(group["accountIds"]), known)
                 dispersed_rank = _best_matching_rank(dispersed, set(group["accountIds"]), known)

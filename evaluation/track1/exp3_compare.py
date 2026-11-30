@@ -1,4 +1,7 @@
-"""Two-step, integrity-checked comparison of frozen exp2 and exp3 results."""
+"""Two-step, integrity-checked comparison of frozen exp2 and exp3 results.
+
+결과 계약 v2와 동결 절차는 `docs/preregistration/score-v3-exp3-supplement-1.md` 4절을 따릅니다.
+"""
 
 from __future__ import annotations
 
@@ -9,39 +12,179 @@ import json
 import math
 from pathlib import Path
 import re
-from typing import Any
+from typing import Any, Mapping
 import uuid
 
 from .results import _assert_outside_repository
 
 
-SCHEMA = "td-exp3-evaluation-result-v1"
-FREEZE_SCHEMA = "td-exp3-freeze-v1"
+SCHEMA = "td-exp3-evaluation-result-v2"
+LEGACY_SCHEMA = "td-exp3-evaluation-result-v1"
+FREEZE_SCHEMA = "td-exp3-freeze-v2"
+SOURCE_SCHEMA = "td-eval-source-input-v1"
+SCOPE_SCHEMA = "td-eval-scope-v2"
+# 보충 사전등록 1절: 슬롯별 scoreVersion, projectionVersion
 MODELS = {
     "v2": ("score-v2-exp1", "projection-v2.1-account-relative-hub"),
     "exp2": ("score-v2-exp2-multi-performance-recurrence", "projection-v2.2-exp2-ipwindow-softhub"),
-    "exp3_e1": ("score-v3-exp3-continuity", "projection-v3-exp3-continuity-ipwindow-2offset"),
-    "exp3_e1_e2": ("score-v3-exp3-continuity", "projection-v3-exp3-continuity-ipwindow-2offset"),
+    "exp3_e1": ("score-v3-exp3-continuity", "projection-v3-exp3-e1-ipwindow-purchase-0offset"),
+    "exp3_e1_e2": ("score-v3-exp3-continuity", "projection-v3-exp3-e1-e2-ipwindow-purchase-0offset"),
     "exp3": ("score-v3-exp3-continuity", "projection-v3-exp3-continuity-ipwindow-2offset"),
 }
+FEATURE_STAGES = {"v2": "V2", "exp2": "EXP2", "exp3_e1": "E1", "exp3_e1_e2": "E1_E2", "exp3": "E1_E2_E3"}
+# 보충 사전등록 S2: 모델별 등급 임계값(HIGH, MEDIUM). 해시 입력이므로 문자열로 고정합니다.
+BAND_THRESHOLDS = {"v2": ("0.6", "0.3"), "exp2": ("0.40", "0.20"), "exp3_e1": ("0.40", "0.20"),
+                   "exp3_e1_e2": ("0.40", "0.20"), "exp3": ("0.40", "0.20")}
+LINK_STAGES = frozenset({"E1_E2", "E1_E2_E3"})
 SHA256 = re.compile(r"^[0-9a-f]{64}$")
+COMMIT = re.compile(r"^[0-9a-f]{40,64}$")
+UTC_MICROS = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$")
+GDS_VERSION = re.compile(r"^gds-[0-9]+(?:\.[0-9]+){1,2}$")
+RESOURCE_TYPES = frozenset({"address_hash", "device_id_hash", "phone_hash", "refund_account_hash"})
+EXECUTION_KEYS = frozenset({"model", "featureStage", "scoreVersion", "projectionVersion", "algorithmVersion",
+                            "backendCommit", "dataCommit", "backendArtifactSha256", "analysisAsOf",
+                            "analysisAsOfUsage", "jvmTimeZone", "bandThresholds"})
+SCOPE_ITEM_KEYS = frozenset({"eventId", "performanceId", "ledgerVersionId", "sourceBatchId", "sourceFileSha256",
+                             "sourceEventCode", "sourcePerformanceCode"})
 
 
 def _repository_root() -> Path:
     return Path(__file__).resolve().parents[2]
 
 
-def _read_result(path: Path, expected_model: str, evaluation_id: str | None = None) -> tuple[bytes, dict[str, Any]]:
+def canonical_bytes(value: Any) -> bytes:
+    """보충 사전등록 4.1 canonical JSON(UTF-8, 키 정렬, 공백 없음, 비ASCII 그대로)입니다."""
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+def canonical_sha256(value: Any) -> str:
+    return hashlib.sha256(canonical_bytes(value)).hexdigest()
+
+
+def _non_empty(value: Any) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def validate_source_input(document: Any) -> dict[str, Any]:
+    """공통 원본 문서를 검사하고 파일 SHA-256별 회차 코드 집합을 돌려줍니다."""
+    if not isinstance(document, dict) or set(document) != {"schema", "files"} or document["schema"] != SOURCE_SCHEMA:
+        raise ValueError("sourceInput does not match the registered source schema")
+    files = document["files"]
+    if not isinstance(files, list) or not files:
+        raise ValueError("sourceInput must list at least one original file")
+    seen_files: set[str] = set()
+    seen_codes: set[tuple[str, str]] = set()
+    by_file: dict[str, set[tuple[str, str]]] = {}
+    for item in files:
+        if (not isinstance(item, dict) or set(item) != {"sha256", "bytes", "rows", "supplierScopes"}
+                or not isinstance(item["sha256"], str) or not SHA256.fullmatch(item["sha256"])
+                or isinstance(item["bytes"], bool) or not isinstance(item["bytes"], int) or item["bytes"] < 1
+                or isinstance(item["rows"], bool) or not isinstance(item["rows"], int) or item["rows"] < 1
+                or not isinstance(item["supplierScopes"], list) or not item["supplierScopes"]):
+            raise ValueError("sourceInput file entries are invalid")
+        if item["sha256"] in seen_files:
+            raise ValueError("the same original file appears twice in sourceInput")
+        seen_files.add(item["sha256"])
+        codes = []
+        for code in item["supplierScopes"]:
+            if not isinstance(code, list) or len(code) != 2 or not all(_non_empty(part) for part in code):
+                raise ValueError("sourceInput supplier scopes must be [eventCode, performanceCode] pairs")
+            pair = (code[0], code[1])
+            if pair in seen_codes:
+                raise ValueError("one supplier performance code appears in two original files")
+            seen_codes.add(pair)
+            codes.append(pair)
+        if codes != sorted(codes):
+            raise ValueError("sourceInput supplier scopes must be sorted")
+        by_file[item["sha256"]] = set(codes)
+    if [item["sha256"] for item in files] != sorted(seen_files):
+        raise ValueError("sourceInput files must be sorted by SHA-256")
+    return by_file
+
+
+def validate_scope(document: Any, source_files: Mapping[str, set[tuple[str, str]]]) -> list[dict[str, Any]]:
+    """분석 범위 문서를 검사합니다. 각 원장 버전은 원본 파일 하나와 회차 코드 하나에 대응해야 합니다."""
+    if (not isinstance(document, dict)
+            or set(document) != {"schema", "supplierNamespace", "analysisStartAt", "analysisEndAt", "analysisAsOf", "ledgerScopes"}
+            or document["schema"] != SCOPE_SCHEMA or not _non_empty(document["supplierNamespace"])):
+        raise ValueError("scope does not match the registered scope schema")
+    for key in ("analysisStartAt", "analysisEndAt", "analysisAsOf"):
+        if not isinstance(document[key], str) or not UTC_MICROS.fullmatch(document[key]):
+            raise ValueError("scope times must be UTC with six fractional digits")
+    if not document["analysisStartAt"] < document["analysisEndAt"] <= document["analysisAsOf"]:
+        raise ValueError("scope times must satisfy start < end <= analysisAsOf")
+    items = document["ledgerScopes"]
+    if not isinstance(items, list) or not items:
+        raise ValueError("scope must list selected ledger scopes")
+    seen_versions: set[str] = set()
+    seen_codes: set[tuple[str, str]] = set()
+    for item in items:
+        if not isinstance(item, dict) or set(item) != SCOPE_ITEM_KEYS or not all(_non_empty(item[key]) for key in SCOPE_ITEM_KEYS):
+            raise ValueError("scope ledger entries are invalid")
+        code = (item["sourceEventCode"], item["sourcePerformanceCode"])
+        if item["ledgerVersionId"] in seen_versions or code in seen_codes:
+            raise ValueError("scope ledger versions and supplier performance codes must be unique")
+        seen_versions.add(item["ledgerVersionId"])
+        seen_codes.add(code)
+        if item["sourceFileSha256"] not in source_files or code not in source_files[item["sourceFileSha256"]]:
+            raise ValueError("scope ledger entry does not map to its original file and supplier code")
+    order = [(item["performanceId"], item["ledgerVersionId"]) for item in items]
+    if order != sorted(order):
+        raise ValueError("scope ledger entries must be sorted by performanceId and ledgerVersionId")
+    return items
+
+
+def _validate_model_input(model: str, document: Any, ledger_versions: set[str]) -> None:
+    if model == "v2":
+        artifacts = document.get("bulkJobArtifacts") if isinstance(document, dict) and set(document) == {"bulkJobArtifacts"} else None
+        if (not isinstance(artifacts, list) or not artifacts
+                or not all(isinstance(item, dict) and set(item) == {"ledgerVersionId", "artifactSha256"}
+                           and _non_empty(item["ledgerVersionId"]) and isinstance(item["artifactSha256"], str)
+                           and SHA256.fullmatch(item["artifactSha256"]) for item in artifacts)
+                or [item["ledgerVersionId"] for item in artifacts] != sorted(ledger_versions)):
+            raise ValueError("v2 modelInput must record one bulk job artifact per selected ledger version")
+        return
+    if (not isinstance(document, dict) or set(document) != {"artifactSha256", "quantitySidecarSha256"}
+            or not isinstance(document["artifactSha256"], str) or not SHA256.fullmatch(document["artifactSha256"])
+            or not (document["quantitySidecarSha256"] is None
+                    or (isinstance(document["quantitySidecarSha256"], str) and SHA256.fullmatch(document["quantitySidecarSha256"])))):
+        raise ValueError("multi-performance modelInput must record the product artifact hashes")
+
+
+def _validate_execution(model: str, config: Any, scope: dict[str, Any]) -> None:
+    if not isinstance(config, dict) or set(config) != EXECUTION_KEYS:
+        raise ValueError("executionConfig does not match the registered execution fields")
+    score_version, projection_version = MODELS[model]
+    if (config["model"] != model or config["featureStage"] != FEATURE_STAGES[model]
+            or config["scoreVersion"] != score_version or config["projectionVersion"] != projection_version
+            or config["bandThresholds"] != list(BAND_THRESHOLDS[model]) or config["jvmTimeZone"] != "UTC"
+            or not isinstance(config["algorithmVersion"], str) or not GDS_VERSION.fullmatch(config["algorithmVersion"])
+            or not all(isinstance(config[key], str) and COMMIT.fullmatch(config[key]) for key in ("backendCommit", "dataCommit"))
+            or not isinstance(config["backendArtifactSha256"], str) or not SHA256.fullmatch(config["backendArtifactSha256"])):
+        raise ValueError("executionConfig does not match the registered model, stage, version or thresholds")
+    if model == "v2":
+        if config["analysisAsOfUsage"] != "NOT_USED" or config["analysisAsOf"] is not None:
+            raise ValueError("v2 must record that it does not use analysisAsOf")
+    elif config["analysisAsOfUsage"] != "USED" or config["analysisAsOf"] != scope["analysisAsOf"]:
+        raise ValueError("multi-performance model analysisAsOf must equal the evaluation set T_asOf")
+
+
+def _read_result(path: Path, expected_model: str, evaluation_id: str | None = None,
+                 h2_event: str | None = None) -> tuple[bytes, dict[str, Any]]:
     resolved = path.resolve(strict=True)
     if _repository_root() == resolved or _repository_root() in resolved.parents:
         raise ValueError("evaluation input must be outside the Git repository")
     raw = resolved.read_bytes()
     value = json.loads(raw)
+    if isinstance(value, dict) and value.get("schemaVersion") == LEGACY_SCHEMA:
+        raise ValueError("v1 results are development records only and cannot be frozen")
     if not isinstance(value, dict) or value.get("schemaVersion") != SCHEMA:
         raise ValueError("analysis result does not match the registered result contract")
     if value.get("model") != expected_model:
         raise ValueError("analysis result model does not match its freeze slot")
-    if not isinstance(value.get("evaluationId"), str) or not value["evaluationId"].strip():
+    if value.get("featureStage") != FEATURE_STAGES[expected_model]:
+        raise ValueError("analysis result featureStage does not match its freeze slot")
+    if not _non_empty(value.get("evaluationId")):
         raise ValueError("evaluationId is required")
     if evaluation_id is not None and value["evaluationId"] != evaluation_id:
         raise ValueError("analysis result evaluationId does not match the other frozen runs")
@@ -49,16 +192,39 @@ def _read_result(path: Path, expected_model: str, evaluation_id: str | None = No
         raise ValueError("only completed analysis results can be frozen")
     if value.get("scoreVersion") != MODELS[expected_model][0] or value.get("projectionVersion") != MODELS[expected_model][1]:
         raise ValueError("analysis result score or projection version does not match the registered model")
-    for key in ("inputSha256", "scopeSha256"):
-        if not isinstance(value.get(key), str) or not SHA256.fullmatch(value[key]):
-            raise ValueError(f"{key} must be a lowercase SHA-256")
-    if not isinstance(value.get("productCommit"), str) or not re.fullmatch(r"[0-9a-f]{40,64}", value["productCommit"]):
-        raise ValueError("productCommit must be a Git commit hash")
-    algorithm_status = value.get("algorithmStatus")
-    if not isinstance(algorithm_status, dict) or not algorithm_status or not all(
-        isinstance(key, str) and isinstance(status, str) for key, status in algorithm_status.items()
-    ):
-        raise ValueError("algorithmStatus must record the execution state of each analysis algorithm")
+    if value.get("bandThresholds") != list(BAND_THRESHOLDS[expected_model]):
+        raise ValueError("analysis result band thresholds do not match the registered model")
+    source_files = validate_source_input(value.get("sourceInput"))
+    scope_items = validate_scope(value.get("scope"), source_files)
+    for key, document in (("sourceInputSha256", "sourceInput"), ("scopeSha256", "scope"),
+                          ("modelInputSha256", "modelInput"), ("executionConfigSha256", "executionConfig")):
+        if not isinstance(value.get(key), str) or canonical_sha256(value.get(document)) != value[key]:
+            raise ValueError(f"{key} does not match its canonical document")
+    referenced_files = {item["sourceFileSha256"] for item in scope_items}
+    if referenced_files != set(source_files):
+        raise ValueError("every original file must map to a selected ledger scope")
+    ledger_versions = {item["ledgerVersionId"] for item in scope_items}
+    _validate_model_input(expected_model, value.get("modelInput"), ledger_versions)
+    _validate_execution(expected_model, value.get("executionConfig"), value["scope"])
+    usage = "NOT_USED" if expected_model == "v2" else "USED"
+    if value.get("analysisAsOf") != value["scope"]["analysisAsOf"] or value.get("analysisAsOfUsage") != usage:
+        raise ValueError("analysis result must record the set T_asOf and this model's analysisAsOf usage")
+    algorithm = value.get("algorithmStatus")
+    if algorithm != {"louvain": "EXECUTED:" + value["executionConfig"]["algorithmVersion"]}:
+        raise ValueError("algorithmStatus must record an executed GDS Louvain run; proxy results are not accepted")
+    source_ids = value.get("sourceIds")
+    if (not isinstance(source_ids, list) or not source_ids or len(source_ids) != len(set(source_ids))
+            or not all(_non_empty(item) for item in source_ids)
+            or (expected_model != "v2" and len(source_ids) != 1)):
+        raise ValueError("sourceIds must identify the product run or v2 bulk jobs")
+    events = {item["sourceEventCode"] for item in scope_items}
+    if h2_event is None:
+        if "h2Event" in value:
+            raise ValueError("only the per-event H2 exp2 inputs carry h2Event")
+    elif expected_model != "exp2" or value.get("h2Event") != h2_event or events != {h2_event}:
+        raise ValueError("per-event H2 exp2 result must cover exactly its registered event")
+    performances = {item["performanceId"] for item in scope_items}
+    high, medium = (float(item) for item in BAND_THRESHOLDS[expected_model])
     candidates = value.get("candidates")
     if not isinstance(candidates, list):
         raise ValueError("candidates must be an array")
@@ -79,32 +245,43 @@ def _read_result(path: Path, expected_model: str, evaluation_id: str | None = No
         if len(accounts) != len(set(accounts)):
             raise ValueError("candidate account identifiers must be unique within a candidate")
         scenario_id = candidate.get("scenarioId")
-        if scenario_id is not None and (not isinstance(scenario_id, str) or not scenario_id.strip()):
+        if scenario_id is not None and not _non_empty(scenario_id):
             raise ValueError("scenarioId must be a non-empty string when supplied")
         performance_ids = candidate.get("performanceIds", [])
-        if not isinstance(performance_ids, list) or not all(isinstance(item, str) and item for item in performance_ids):
-            raise ValueError("performanceIds must contain non-empty identifiers")
-        band = "HIGH" if score >= 0.40 else "MEDIUM" if score >= 0.20 else "LOW"
+        if (not isinstance(performance_ids, list) or not all(isinstance(item, str) and item for item in performance_ids)
+                or not set(performance_ids) <= performances):
+            raise ValueError("performanceIds must contain identifiers from the frozen scope")
+        if expected_model == "v2" and len(performance_ids) != 1:
+            raise ValueError("v2 candidates come from exactly one performance")
+        band = "HIGH" if score >= high else "MEDIUM" if score >= medium else "LOW"
         if candidate.get("priorityBand") != band:
             raise ValueError("candidate priorityBand does not match the registered thresholds")
     completed_scenarios = value.get("completedScenarioIds", [])
     if (not isinstance(completed_scenarios, list)
-            or not all(isinstance(item, str) and item.strip() for item in completed_scenarios)
+            or not all(_non_empty(item) for item in completed_scenarios)
             or len(completed_scenarios) != len(set(completed_scenarios))):
         raise ValueError("completedScenarioIds must contain unique non-empty scenario identifiers")
     if "completedScenarioIds" in value:
         candidate_scenarios = {row["scenarioId"] for row in candidates if row.get("scenarioId") is not None}
         if not candidate_scenarios.issubset(set(completed_scenarios)):
             raise ValueError("every candidate scenarioId must be listed in completedScenarioIds")
-    candidate_ids = {candidate["candidateId"] for candidate in candidates}
     links = value.get("candidateLinks", [])
+    stage = FEATURE_STAGES[expected_model]
     if not isinstance(links, list):
         raise ValueError("candidateLinks must be an array")
+    if stage not in LINK_STAGES:
+        if links or value.get("candidateLinksStatus") != "NOT_APPLICABLE":
+            raise ValueError("models without E2 cannot carry resource-continuity links")
+    elif value.get("candidateLinksStatus") != "PRODUCT_STORED":
+        raise ValueError("E2 models must export the product-stored candidate links")
     for link in links:
         if (not isinstance(link, dict) or link.get("signalType") != "RESOURCE_CONTINUITY"
-                or link.get("sourceCandidateId") not in candidate_ids
-                or link.get("targetCandidateId") not in candidate_ids
-                or link.get("sourceCandidateId") == link.get("targetCandidateId")):
+                or link.get("sourceCandidateId") not in ids
+                or link.get("targetCandidateId") not in ids
+                or link.get("sourceCandidateId") == link.get("targetCandidateId")
+                or not isinstance(link.get("sharedResourceTypes"), list) or not link["sharedResourceTypes"]
+                or not set(link["sharedResourceTypes"]) <= RESOURCE_TYPES
+                or link.get("qualificationBasis") not in ("MULTI_TYPE_SHARED", "SINGLE_TYPE_VERIFIED_Q")):
             raise ValueError("candidateLinks must identify direct resource-continuity candidate pairs")
     families = value.get("candidateFamilies")
     if families is not None:
@@ -113,7 +290,7 @@ def _read_result(path: Path, expected_model: str, evaluation_id: str | None = No
         for family in families:
             if (not isinstance(family, dict) or not isinstance(family.get("familyId"), str)
                     or not isinstance(family.get("candidateIds"), list) or not family["candidateIds"]
-                    or not all(isinstance(item, str) and item in candidate_ids for item in family["candidateIds"])
+                    or not all(isinstance(item, str) and item in ids for item in family["candidateIds"])
                     or len(family["candidateIds"]) != len(set(family["candidateIds"]))):
                 raise ValueError("candidateFamilies must reference unique frozen candidates")
             score_value = family.get("familyScore")
@@ -122,11 +299,39 @@ def _read_result(path: Path, expected_model: str, evaluation_id: str | None = No
     return raw, value
 
 
+def _shared_execution(value: dict[str, Any]) -> tuple[str, str, str]:
+    config = value["executionConfig"]
+    return config["backendCommit"], config["dataCommit"], config["algorithmVersion"]
+
+
+def _check_h2_subset(main: dict[str, Any], h2: dict[str, Any], event: str) -> None:
+    """공연별 H2 exp2 결과가 세트 범위의 해당 공연 부분과 정확히 같은지 확인합니다(보충 사전등록 4.4)."""
+    main_scope, h2_scope = main["scope"], h2["scope"]
+    for key in ("supplierNamespace", "analysisStartAt", "analysisEndAt", "analysisAsOf"):
+        if main_scope[key] != h2_scope[key]:
+            raise ValueError("per-event H2 exp2 result must share the set window, namespace and T_asOf")
+    expected = [item for item in main_scope["ledgerScopes"] if item["sourceEventCode"] == event]
+    if h2_scope["ledgerScopes"] != expected:
+        raise ValueError("per-event H2 exp2 scope must equal the set scope restricted to its event")
+    main_files = {item["sha256"]: item for item in main["sourceInput"]["files"]}
+    needed = {item["sourceFileSha256"] for item in expected}
+    h2_files = {item["sha256"]: item for item in h2["sourceInput"]["files"]}
+    if set(h2_files) != needed or any(h2_files[sha] != main_files.get(sha) for sha in h2_files):
+        raise ValueError("per-event H2 exp2 original files must be the set files for that event")
+    if _shared_execution(h2) != _shared_execution(main):
+        raise ValueError("per-event H2 exp2 result must use the same product commits and GDS version")
+
+
 def freeze_exp3(
     *, evaluation_id: str, evaluation_round: int, v2_path: Path, exp2_path: Path,
     exp3_e1_path: Path, exp3_e1_e2_path: Path, exp3_path: Path, output_dir: Path,
+    h2_exp2_paths: Mapping[str, Path] | None = None,
 ) -> Path:
-    """Copy all registered model and feature-step outputs without opening truth or mappings."""
+    """다섯 모델과 공연별 H2 exp2 결과를 정답과 대응표 없이 동결합니다.
+
+    manifest에는 결과 파일 해시만 기록하고 자기 해시는 넣지 않습니다. 돌려준 manifest 파일의
+    SHA-256은 정답 개봉 전에 저장소와 결과 폴더 밖의 실험 기록에 적어야 합니다.
+    """
     if evaluation_round not in (1, 2):
         raise ValueError("evaluation_round must be 1 or 2")
     parsed_id = str(uuid.UUID(evaluation_id))
@@ -137,81 +342,124 @@ def freeze_exp3(
         ("exp3_e1_e2", exp3_e1_e2_path), ("exp3", exp3_path),
     ):
         loaded[model] = _read_result(path, model, parsed_id)
-    metadata = {(item[1]["inputSha256"], item[1]["scopeSha256"]) for item in loaded.values()}
-    if len(metadata) != 1:
-        raise ValueError("v2, exp2 and exp3 must use the same input and selected scope")
+    reference = loaded["exp3"][1]
+    for model, (_, value) in loaded.items():
+        if (value["sourceInputSha256"] != reference["sourceInputSha256"]
+                or value["scopeSha256"] != reference["scopeSha256"]
+                or value["analysisAsOf"] != reference["analysisAsOf"]):
+            raise ValueError("all five models must use the same original input, scope and T_asOf")
+        if _shared_execution(value) != _shared_execution(reference):
+            raise ValueError("all five models must use the same product commits and GDS version")
+    run_ids = [item for _, value in loaded.values() for item in value["sourceIds"]]
+    if len(run_ids) != len(set(run_ids)):
+        raise ValueError("each model must come from its own independent product run")
+    events = sorted({item["sourceEventCode"] for item in reference["scope"]["ledgerScopes"]})
+    h2_paths = dict(h2_exp2_paths or {})
+    if len(events) == 1:
+        if h2_paths:
+            raise ValueError("a single-event set computes H2 from the five frozen models only")
+    elif set(h2_paths) != set(events):
+        raise ValueError("a multi-event set requires one per-event H2 exp2 result for every event")
+    h2_loaded: dict[str, tuple[bytes, dict[str, Any]]] = {}
+    for event in events if len(events) > 1 else []:
+        raw, value = _read_result(h2_paths[event], "exp2", parsed_id, h2_event=event)
+        _check_h2_subset(reference, value, event)
+        if set(value["sourceIds"]) & {item for _, v in loaded.values() for item in v["sourceIds"]}:
+            raise ValueError("per-event H2 exp2 result must come from its own product run")
+        h2_loaded[event] = (raw, value)
     target_dir = output_dir / f"freeze-{parsed_id}"
     target_dir.mkdir(parents=True, exist_ok=False)
-    files: dict[str, dict[str, object]] = {}
-    try:
-        for model, (raw, _) in loaded.items():
-            name = f"{model}.json"
-            (target_dir / name).write_bytes(raw)
-            files[model] = {"file": name, "sha256": hashlib.sha256(raw).hexdigest(), "bytes": len(raw)}
-        manifest: dict[str, object] = {
-            "schemaVersion": FREEZE_SCHEMA,
-            "evaluationId": parsed_id,
-            "evaluationRound": evaluation_round,
-            "frozenAtUtc": datetime.now(timezone.utc).isoformat(),
-            "inputSha256": next(iter(metadata))[0],
-            "scopeSha256": next(iter(metadata))[1],
-            "models": {
-                model: {
-                    **files[model],
-                    "scoreVersion": value["scoreVersion"],
-                    "projectionVersion": value["projectionVersion"],
-                    "productCommit": value["productCommit"],
-                    "algorithmStatus": value["algorithmStatus"],
-                }
-                for model, (_, value) in loaded.items()
-            },
-            "truthAccess": "NOT_READ",
-            "mappingAccess": "NOT_READ",
-        }
-        canonical = json.dumps(manifest, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
-        manifest["manifestSha256"] = hashlib.sha256(canonical).hexdigest()
-        manifest_path = target_dir / "freeze.json"
-        manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, sort_keys=True, indent=2) + "\n", encoding="utf-8")
-    except Exception:
-        # Preserve partial freeze artifacts for inspection; never silently replace or clean them.
-        raise
+    models: dict[str, dict[str, Any]] = {}
+    for model, (raw, value) in loaded.items():
+        name = f"{model}.json"
+        with (target_dir / name).open("xb") as stream:
+            stream.write(raw)
+        models[model] = {"file": name, "sha256": hashlib.sha256(raw).hexdigest(), "bytes": len(raw),
+                         "featureStage": value["featureStage"], "scoreVersion": value["scoreVersion"],
+                         "projectionVersion": value["projectionVersion"],
+                         "modelInputSha256": value["modelInputSha256"],
+                         "executionConfigSha256": value["executionConfigSha256"]}
+    h2_entries: dict[str, dict[str, Any]] = {}
+    for index, (event, (raw, value)) in enumerate(sorted(h2_loaded.items()), start=1):
+        name = f"h2-exp2-{index}.json"
+        with (target_dir / name).open("xb") as stream:
+            stream.write(raw)
+        h2_entries[event] = {"file": name, "sha256": hashlib.sha256(raw).hexdigest(), "bytes": len(raw),
+                             "scopeSha256": value["scopeSha256"], "sourceInputSha256": value["sourceInputSha256"],
+                             "executionConfigSha256": value["executionConfigSha256"]}
+    manifest: dict[str, Any] = {
+        "schemaVersion": FREEZE_SCHEMA,
+        "evaluationId": parsed_id,
+        "evaluationRound": evaluation_round,
+        "frozenAtUtc": datetime.now(timezone.utc).isoformat(),
+        "sourceInputSha256": reference["sourceInputSha256"],
+        "scopeSha256": reference["scopeSha256"],
+        "analysisAsOf": reference["analysisAsOf"],
+        "events": events,
+        "models": models,
+        "h2Exp2": h2_entries,
+        "truthAccess": "NOT_READ",
+        "mappingAccess": "NOT_READ",
+    }
+    manifest_path = target_dir / "freeze.json"
+    with manifest_path.open("xb") as stream:
+        stream.write(canonical_bytes(manifest) + b"\n")
     return manifest_path
 
 
-def _verify_freeze(freeze_dir: Path) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
+def manifest_file_sha256(manifest_path: Path) -> str:
+    """외부 실험 기록에 적을 freeze manifest 파일 바이트의 SHA-256입니다."""
+    return hashlib.sha256(Path(manifest_path).read_bytes()).hexdigest()
+
+
+def _verify_freeze(freeze_dir: Path, expected_manifest_sha256: str) -> tuple[dict[str, Any], dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
     manifest_path = freeze_dir / "freeze.json"
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    if not isinstance(manifest, dict) or manifest.get("schemaVersion") != FREEZE_SCHEMA:
+    manifest_raw = manifest_path.read_bytes()
+    if not isinstance(expected_manifest_sha256, str) or not SHA256.fullmatch(expected_manifest_sha256):
+        raise ValueError("an external freeze manifest SHA-256 is required before scoring")
+    if hashlib.sha256(manifest_raw).hexdigest() != expected_manifest_sha256:
+        raise ValueError("freeze manifest does not match the external record")
+    manifest = json.loads(manifest_raw)
+    if not isinstance(manifest, dict) or manifest.get("schemaVersion") != FREEZE_SCHEMA or "manifestSha256" in manifest:
         raise ValueError("freeze manifest schema is invalid")
     if manifest.get("truthAccess") != "NOT_READ" or manifest.get("mappingAccess") != "NOT_READ":
         raise ValueError("freeze manifest must record that truth and mapping were not read")
     if manifest.get("evaluationRound") not in (1, 2):
         raise ValueError("freeze manifest must identify evaluation round 1 or 2")
-    expected_hash = manifest.get("manifestSha256")
-    unsigned = {key: value for key, value in manifest.items() if key != "manifestSha256"}
-    canonical = json.dumps(unsigned, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    if not isinstance(expected_hash, str) or hashlib.sha256(canonical).hexdigest() != expected_hash:
-        raise ValueError("freeze manifest integrity check failed")
-    outputs: dict[str, dict[str, Any]] = {}
     models = manifest.get("models")
     if not isinstance(models, dict) or set(models) != set(MODELS):
         raise ValueError("freeze must contain v2, exp2, exp3_e1, exp3_e1_e2 and exp3")
-    for model, expected_version in MODELS.items():
-        entry = models[model]
-        if not isinstance(entry, dict) or entry.get("file") != f"{model}.json":
-            raise ValueError("freeze model path is invalid")
-        raw = (freeze_dir / entry["file"]).read_bytes()
+
+    def frozen_file(entry: Any, label: str) -> Path:
+        if not isinstance(entry, dict) or not isinstance(entry.get("file"), str) or "/" in entry["file"] or "\\" in entry["file"]:
+            raise ValueError("freeze file entry is invalid")
+        path = freeze_dir / entry["file"]
+        raw = path.read_bytes()
         if len(raw) != entry.get("bytes") or hashlib.sha256(raw).hexdigest() != entry.get("sha256"):
-            raise ValueError(f"frozen {model} result integrity check failed")
-        value = json.loads(raw)
-        if (value.get("evaluationId") != manifest.get("evaluationId")
-                or value.get("scoreVersion") != expected_version[0]
-                or value.get("projectionVersion") != expected_version[1]
-                or value.get("productCommit") != entry.get("productCommit")
-                or value.get("algorithmStatus") != entry.get("algorithmStatus")):
+            raise ValueError(f"frozen {label} result integrity check failed")
+        return path
+
+    outputs: dict[str, dict[str, Any]] = {}
+    for model in MODELS:
+        entry = models[model]
+        if entry.get("file") != f"{model}.json":
+            raise ValueError("freeze model path is invalid")
+        _, value = _read_result(frozen_file(entry, model), model, manifest.get("evaluationId"))
+        if (value["sourceInputSha256"] != manifest.get("sourceInputSha256") or value["scopeSha256"] != manifest.get("scopeSha256")
+                or value["executionConfigSha256"] != entry.get("executionConfigSha256")):
             raise ValueError(f"frozen {model} result metadata does not match the manifest")
         outputs[model] = value
-    return manifest, outputs
+    events = manifest.get("events")
+    h2_entries = manifest.get("h2Exp2")
+    if (not isinstance(events, list) or events != sorted({item["sourceEventCode"] for item in outputs["exp3"]["scope"]["ledgerScopes"]})
+            or not isinstance(h2_entries, dict) or (len(events) == 1 and h2_entries) or (len(events) > 1 and set(h2_entries) != set(events))):
+        raise ValueError("freeze H2 inputs do not match the frozen events")
+    h2_outputs: dict[str, dict[str, Any]] = {}
+    for event, entry in h2_entries.items():
+        _, value = _read_result(frozen_file(entry, f"H2 {event}"), "exp2", manifest.get("evaluationId"), h2_event=event)
+        _check_h2_subset(outputs["exp3"], value, event)
+        h2_outputs[event] = value
+    return manifest, outputs, h2_outputs
 
 
 def _truth_roles(payload: Any) -> tuple[dict[str, set[str]], dict[str, set[str]], set[str], set[str]]:
@@ -411,6 +659,7 @@ def _scenario_hypotheses(
     *, truth: dict[str, Any], roles: dict[str, str], normal_groups: dict[str, set[str]],
     ambiguous: set[str], account_map: dict[str, str], runs: dict[str, dict[str, Any]],
     mapped: dict[str, list[dict[str, Any]]], metrics: dict[str, dict[str, Any]],
+    performance_events: Mapping[str, str] | None = None,
 ) -> dict[str, dict[str, Any]]:
     inputs = truth.get("scenarioInputs", {})
     if not isinstance(inputs, dict):
@@ -563,6 +812,12 @@ def _scenario_hypotheses(
                    and pair["leftAccountId"] in roles and pair["rightAccountId"] in roles
                    and pair["leftPerformanceId"] != pair["rightPerformanceId"] for pair in pairs):
             raise ValueError("H8 pairs must identify evaluation accounts on distinct performances")
+        # 사전등록 H8: 서로 다른 공연(event)에 걸친 쌍만 분모에 둡니다. 같은 공연의 다른 회차 쌍은 거절합니다.
+        if performance_events is not None and not all(
+                pair["leftPerformanceId"] in performance_events and pair["rightPerformanceId"] in performance_events
+                and performance_events[pair["leftPerformanceId"]] != performance_events[pair["rightPerformanceId"]]
+                for pair in pairs):
+            raise ValueError("H8 pairs must cross different events within the frozen scope")
         if not has_mapping(account for pair in pairs for account in (pair["leftAccountId"], pair["rightAccountId"])):
             output["H8"] = not_assessable("candidate-to-truth mappings for the registered account pairs are missing")
         else:
@@ -655,21 +910,29 @@ def _scenario_hypotheses(
     return output
 
 
-def score_exp3(*, freeze_dir: Path, truth_path: Path, account_map_path: Path, output_dir: Path) -> Path:
-    """Verify both frozen evaluation rounds before opening truth or correspondence inputs."""
+def score_exp3(*, freeze_dir: Path, truth_path: Path, account_map_path: Path, output_dir: Path,
+               expected_manifest_sha256s: list[str] | tuple[str, ...] = ()) -> Path:
+    """두 평가 세트의 동결을 외부 manifest 해시로 확인한 뒤에만 정답과 대응표를 엽니다."""
     _assert_outside_repository(output_dir, _repository_root())
     _assert_outside_repository(freeze_dir, _repository_root())
     freeze_dirs = sorted(path for path in freeze_dir.glob("freeze-*") if path.is_dir())
     if len(freeze_dirs) != 2:
         raise ValueError("both evaluation rounds must be frozen before scoring")
-    frozen: dict[int, tuple[dict[str, Any], dict[str, dict[str, Any]]]] = {}
+    expected = set(expected_manifest_sha256s)
+    if len(expected) != 2 or len(tuple(expected_manifest_sha256s)) != 2:
+        raise ValueError("two distinct external freeze manifest SHA-256 values are required before scoring")
+    frozen: dict[int, tuple[dict[str, Any], dict[str, dict[str, Any]], dict[str, dict[str, Any]], str]] = {}
     evaluation_ids: set[str] = set()
     for item in freeze_dirs:
-        manifest, runs = _verify_freeze(item)
+        actual = manifest_file_sha256(item / "freeze.json")
+        if actual not in expected:
+            raise ValueError("freeze manifest does not match the external record")
+        expected.discard(actual)
+        manifest, runs, h2_runs = _verify_freeze(item, actual)
         evaluation_round = manifest["evaluationRound"]
         if evaluation_round in frozen or manifest["evaluationId"] in evaluation_ids:
             raise ValueError("frozen evaluation rounds must have distinct round and evaluation identifiers")
-        frozen[evaluation_round] = (manifest, runs)
+        frozen[evaluation_round] = (manifest, runs, h2_runs, actual)
         evaluation_ids.add(manifest["evaluationId"])
     if set(frozen) != {1, 2}:
         raise ValueError("frozen evaluation rounds must include round 1 and round 2")
@@ -690,8 +953,9 @@ def score_exp3(*, freeze_dir: Path, truth_path: Path, account_map_path: Path, ou
         raise ValueError("account map refers to an account absent from the sealed truth")
     evaluation_results: dict[str, Any] = {}
     for evaluation_round in (1, 2):
-        manifest, runs = frozen[evaluation_round]
+        manifest, runs, h2_runs, manifest_sha256 = frozen[evaluation_round]
         mapped = {model: _mapped_candidates(run["candidates"], account_map) for model, run in runs.items()}
+        performance_events = {item["performanceId"]: item["sourceEventCode"] for item in runs["exp3"]["scope"]["ledgerScopes"]}
         metrics = {model: _metrics(mapped[model], roles, normal_groups, ambiguous) for model in runs}
         hypotheses = {
             "H1": {"status": "NOT_ASSESSABLE", "reason": "registered G1-G3 and F1-F2 role groups are not all present"},
@@ -710,15 +974,33 @@ def score_exp3(*, freeze_dir: Path, truth_path: Path, account_map_path: Path, ou
                 hypotheses["H1"] = {"status": "SUPPORTED" if supported else "NOT_SUPPORTED", "scalperBestRanks": scalper_ranks, "familyBestRanks": family_ranks}
             else:
                 hypotheses["H1"] = {"status": "NOT_ASSESSABLE", "reason": "one or more registered groups did not have a candidate meeting the registered match thresholds"}
-        h2_exp2 = _legacy_candidate_precision_at5(mapped["exp2"], roles, ambiguous)
-        h2_v2 = _legacy_candidate_precision_at5(mapped["v2"], roles, ambiguous)
-        hypotheses["H2"] = {"status": "SUPPORTED" if h2_exp2 is not None and h2_v2 is not None and h2_exp2 > h2_v2 else "NOT_SUPPORTED" if h2_exp2 is not None and h2_v2 is not None else "NOT_ASSESSABLE", "exp2PrecisionAt5": h2_exp2, "v2PrecisionAt5": h2_v2}
+        # H2(보충 사전등록 5절): 공연별로 v2 회차 통합 목록과 같은 범위 exp2 결과의 후보 단위 precision@5를 비교합니다.
+        def h2_status(exp2_rows: list[dict[str, Any]], v2_rows: list[dict[str, Any]]) -> dict[str, Any]:
+            exp2_value = _legacy_candidate_precision_at5(exp2_rows, roles, ambiguous)
+            v2_value = _legacy_candidate_precision_at5(v2_rows, roles, ambiguous)
+            status = ("SUPPORTED" if exp2_value is not None and v2_value is not None and exp2_value > v2_value
+                      else "NOT_SUPPORTED" if exp2_value is not None and v2_value is not None else "NOT_ASSESSABLE")
+            return {"status": status, "exp2PrecisionAt5": exp2_value, "v2PrecisionAt5": v2_value}
+
+        events = manifest["events"]
+        if len(events) == 1:
+            hypotheses["H2"] = {**h2_status(mapped["exp2"], mapped["v2"]), "event": events[0]}
+        else:
+            per_event = {}
+            for event in events:
+                v2_rows = [row for row in mapped["v2"]
+                           if all(performance_events.get(item) == event for item in row.get("performanceIds", []))]
+                per_event[event] = h2_status(_mapped_candidates(h2_runs[event]["candidates"], account_map), v2_rows)
+            hypotheses["H2"] = {"status": "REPORTED_PER_EVENT", "events": per_event}
+        combined_auxiliary = {"exp2PrecisionAt5": _legacy_candidate_precision_at5(mapped["exp2"], roles, ambiguous),
+                              "v2PrecisionAt5": _legacy_candidate_precision_at5(mapped["v2"], roles, ambiguous)}
         if metrics["exp2"]["normalHighExposureGroupCount"] is not None and metrics["exp3"]["normalHighExposureGroupCount"] is not None:
             delta = metrics["exp3"]["normalHighExposureGroupCount"] - metrics["exp2"]["normalHighExposureGroupCount"]
             hypotheses["H9"] = {"status": "SUPPORTED" if delta <= 1 else "NOT_SUPPORTED", "normalHighGroupDelta": delta, "limit": 1}
         hypotheses.update(_scenario_hypotheses(
             truth=truth_payload, roles=roles, normal_groups=normal_groups, ambiguous=ambiguous,
             account_map=account_map, runs=runs, mapped=mapped, metrics=metrics,
+            performance_events=performance_events,
         ))
         exp2_detected = {group_id for _, group_id in _matching_pairs(
             [set(row["accounts"]) & (set(roles) - ambiguous) for row in mapped["exp2"]], scalper_groups,
@@ -750,13 +1032,15 @@ def score_exp3(*, freeze_dir: Path, truth_path: Path, account_map_path: Path, ou
             })
         evaluation_results[str(evaluation_round)] = {
             "evaluationId": manifest["evaluationId"],
-            "freezeManifestSha256": manifest["manifestSha256"],
-            "inputSha256": manifest["inputSha256"],
+            "freezeManifestSha256": manifest_sha256,
+            "sourceInputSha256": manifest["sourceInputSha256"],
             "scopeSha256": manifest["scopeSha256"],
+            "analysisAsOf": manifest["analysisAsOf"],
+            "h2CombinedPrecisionAt5Auxiliary": combined_auxiliary,
             "results": metrics,
             "featureAdditionComparison": {"status": "COMPUTED", "steps": feature_steps},
             "algorithmStatus": {model: run["algorithmStatus"] for model, run in runs.items()},
-            "productCommit": {model: run["productCommit"] for model, run in runs.items()},
+            "executionConfigSha256": {model: run["executionConfigSha256"] for model, run in runs.items()},
             "hypotheses": hypotheses,
             "pairedGroupDetectionMcNemar": {"exp2Only": exp2_only, "exp3Only": exp3_only,
                                              "exactTwoSidedPValue": _exact_mcnemar_p_value(exp2_only, exp3_only)},

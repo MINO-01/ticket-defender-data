@@ -68,7 +68,9 @@ python -m evaluation.track1 ieee --data-dir D:\ticket-defender-private-data\ieee
 
 ## exp2 및 exp3 동결과 채점
 
-평가 결과 입력은 저장소 밖의 `td-exp3-evaluation-result-v1` JSON이다. 한 회차의 다섯 파일은 `evaluationId`, `inputSha256`, `scopeSha256`가 같아야 하며 모델은 `v2`, `exp2`, `exp3_e1`, `exp3_e1_e2`, `exp3`다. 각 모델 결과는 `analysisStatus=COMPLETED`, score/projection version, 제품 커밋, `algorithmStatus`, 점수, 등급 및 가명 계정 목록을 포함한다. 계정 참조는 원래 ID나 티켓 참조번호가 아닌 평가용 가명 식별자여야 한다. 중복 후보 ID, 후보 내 중복 계정, 잘못된 등급과 실행 버전은 거부한다.
+평가 결과 입력은 저장소 밖의 `td-exp3-evaluation-result-v2` JSON이며 규칙은 `docs/preregistration/score-v3-exp3-supplement-1.md`(태그 `exp3-prereg-supplement-1`)를 따른다. 한 평가 세트의 다섯 파일은 `evaluationId`, `sourceInputSha256`, `scopeSha256`, `analysisAsOf`(세트 공통 `T_asOf`), Backend와 Data 커밋, GDS 버전이 같아야 한다. 모델 슬롯마다 `featureStage`(`V2`, `EXP2`, `E1`, `E1_E2`, `E1_E2_E3`), scoreVersion, projectionVersion, 등급 임계값(v2 0.6/0.3, 나머지 0.40/0.20)이 보충 사전등록 1절 표와 같아야 한다. 각 파일은 공통 원본(`sourceInput`), 분석 범위(`scope`), 모델별 변환 입력(`modelInput`), 실행 설정(`executionConfig`) 문서와 그 canonical SHA-256을 함께 담는다. `algorithmStatus`는 실제 GDS 실행(`EXECUTED:gds-*`)만 허용하며 proxy 결과는 거부한다. v1 파일은 개발 기록으로만 남고 동결할 수 없다.
+
+결과 파일은 `evaluation.track1.result_export`로 만든다. 이 계층은 DB에 접속하지 않고, 운영자가 격리 검증 DB를 읽기 전용으로 조회한 run 값과 원본 파일 정보만 받는다. 원본 파일은 제품 가져오기 기록(선언 해시, 바이트 수, 수락 행 수, 회차 코드)과 하나씩 일치해야 하고, 다공연 run의 원장 범위, 분석 기간, 실제 사용한 `analysisAsOf`는 세트 범위와 같아야 한다. v2는 선택 원장 버전마다 완료 bulk job 하나와 그 artifact SHA-256이 필요하며, 분석 기간 밖 ACTIVE 구매가 있으면 거부한다. 파일은 저장소 밖 새 경로에만 쓰고(덮어쓰기 거절) 쓴 뒤 `_read_result`로 다시 검증한다. `verify_result_matches_source`는 같은 source를 다시 읽어 만든 결과와 파일 내용을 비교해 바꿔치기한 파일을 거절한다. exp3 E2 단계의 `candidateLinks`는 Spring이 재검증해 저장한 링크만 쓰며, E2가 없는 단계는 링크를 가질 수 없다.
 
 ```powershell
 python -m evaluation.track1 compare-exp3 freeze `
@@ -79,24 +81,25 @@ python -m evaluation.track1 compare-exp3 freeze `
   --exp3-e1 D:\ticket-defender-private-results\exp3-e1.json `
   --exp3-e1-e2 D:\ticket-defender-private-results\exp3-e1-e2.json `
   --exp3 D:\ticket-defender-private-results\exp3.json `
+  --h2-exp2 SBX-EVT-A=D:\ticket-defender-private-results\h2-exp2-A.json `
+  --h2-exp2 SBX-EVT-B=D:\ticket-defender-private-results\h2-exp2-B.json `
   --output-dir D:\ticket-defender-private-results\frozen
 ```
 
-`freeze`는 다섯 모델(`v2`, `exp2`, `exp3_e1`, `exp3_e1_e2`, `exp3`) 결과 파일을 모두 받아야 실행되며, 다섯 파일을 복사하고 파일 및 manifest SHA-256을 기록한다. 한 모델이라도 없으면 동결하지 않는다. 두 평가 회차에 각각 다른 UUID를 사용해 `--round 1`과 `--round 2`를 한 번씩 실행하고 같은 출력 루트에 보관한다. 이 명령은 정답이나 PR 7 대응표 경로를 받지 않으며 두 파일을 열 수 없다. 같은 동결 디렉터리는 덮어쓰지 않는다.
+`freeze`는 다섯 모델 결과를 모두 받아야 실행된다. 평가 세트가 공연 둘 이상을 포함하면 공연마다 그 공연 회차만 범위로 한 독립 exp2 결과(`--h2-exp2 공연코드=경로`)가 모두 있어야 하며, 원본 부분집합, 부분 범위, 분석 기간, `T_asOf`, 실행 버전을 검증한다. 공연이 하나면 H2 추가 입력을 받지 않는다. manifest에는 각 결과 파일의 SHA-256과 바이트 수를 기록하고 자기 해시는 넣지 않는다. 명령이 출력하는 `freeze manifest sha256`은 정답 개봉 전에 저장소와 결과 폴더 밖의 실험 기록(진행자 보관)에 적는다. 두 평가 회차에 각각 다른 UUID로 `--round 1`, `--round 2`를 한 번씩 실행한다. 이 명령은 정답이나 대응표 경로를 받지 않으며, 같은 동결 디렉터리는 덮어쓰지 않는다.
 
 채점 전용 정답 파일은 `{"accountRoles":{"평가계정":"SCALPER_G1 또는 NORMAL_F1 또는 미확정 역할"}}` 형식이다. `NORMAL_*` 값은 정상 집단 ID를 겸한다. 대응표는 `{"candidateToTruthAccount":{"후보의 가명 참조":"평가계정"}}` 형식이며, 두 파일 모두 저장소 밖에 보관한다.
 
 ```powershell
 python -m evaluation.track1 compare-exp3 score `
   --freeze-dir D:\ticket-defender-private-results\frozen `
+  --expected-freeze-sha256 <회차1 manifest SHA-256> <회차2 manifest SHA-256> `
   --truth D:\ticket-defender-private-results\sealed-truth.json `
   --account-map D:\ticket-defender-private-results\sealed-account-map.json `
   --output-dir D:\ticket-defender-private-results\scored
 ```
 
-`score`는 저장소 밖 동결 루트에서 회차 1과 2의 서로 다른 manifest 및 열 결과 파일 해시를 먼저 모두 확인한다. 둘 중 하나라도 없거나 검증에 실패하면 정답과 대응표를 열기 전에 종료한다. 검증이 끝난 뒤에만 정답과 대응표를 열고 회차별 JSON 및 Markdown 결과를 출력한다. 집단 매칭은 IoU 0.5 이상, 정답 집단 재현율 0.8 이상, 최대 cardinality 1대1 규칙을 사용한다. `groupPrecision@3/5/10`, 집단 재현율, 전체 HIGH 후보의 정상 집단 노출과 정상 계정 수, 고유 검토 계정 수, 매칭 집단당 조사 비용, 매칭된 집단별 최초 발견 순위와 누적 검토 계정 수를 출력한다. `exp2`, `+E1`, `+E1+E2`, `+E1+E2+E3` 비교를 같은 지표로 보고한다. 기존 후보 단위 precision@5는 H2 판정에 별도로 사용하고, precision@20도 집단 지표와 분리해 보존한다. H1은 필요한 역할 집단이 정답에 있을 때만 계산한다. H9는 두 모델의 정상 집단 HIGH 노출 차이로 판정하며, 두 모델의 집단 검출 차이는 정확 McNemar 대응표와 양측 p값을 함께 기록한다. 등록된 시나리오 입력이 없는 가설은 거짓 판정 대신 `NOT_ASSESSABLE`과 누락 조건을 보고한다. 미제공 대응은 무시하지 않고 가명 해시를 내부 미확정 계정으로 계산에 포함하며, 출력에는 계정 식별자를 내보내지 않는다.
-
-동결 및 채점 기능의 개발 검사는 저장소 밖 임시 폴더와 합성 계정만 사용한다. 평가용 파일을 개발 검사나 설계 조정에 쓰지 않는다.
+`score`는 외부 실험 기록에서 가져온 두 manifest SHA-256과 실제 manifest 파일 해시, 그 안의 모든 결과 파일 해시를 먼저 확인한다. 하나라도 다르거나 없으면 정답과 대응표를 열기 전에 종료한다. 검증이 끝난 뒤에만 정답과 대응표를 열고 회차별 JSON 및 Markdown 결과를 출력한다. 집단 매칭은 IoU 0.5 이상, 정답 집단 재현율 0.8 이상, 최대 cardinality 1대1 규칙을 사용한다. `groupPrecision@3/5/10`, 집단 재현율, 전체 HIGH 후보의 정상 집단 노출과 정상 계정 수, 고유 검토 계정 수, 매칭 집단당 조사 비용, 매칭된 집단별 최초 발견 순위와 누적 검토 계정 수를 출력한다. `exp2`, `+E1`, `+E1+E2`, `+E1+E2+E3` 비교를 같은 지표로 보고한다. H2는 기존 후보 단위 precision@5로 공연마다 판정하며(공연이 둘 이상이면 공연별 결과를 각각 보고), 다공연 통합 목록의 precision@5는 `h2CombinedPrecisionAt5Auxiliary` 보조 값으로만 보고한다. H8은 서로 다른 공연에 걸친 정답 계정 쌍만 받으며 같은 공연의 다른 회차 쌍이 있으면 정답 입력 오류로 멈춘다. H1은 필요한 역할 집단이 정답에 있을 때만 계산한다. H9는 두 모델의 정상 집단 HIGH 노출 차이로 판정하며, 두 모델의 집단 검출 차이는 정확 McNemar 대응표와 양측 p값을 함께 기록한다. 등록된 시나리오 입력이 없는 가설은 거짓 판정 대신 `NOT_ASSESSABLE`과 누락 조건을 보고한다. 미제공 대응은 무시하지 않고 가명 해시를 내부 미확정 계정으로 계산에 포함하며, 출력에는 계정 식별자를 내보내지 않는다.
 
 ### 등록 시나리오 입력 계약
 

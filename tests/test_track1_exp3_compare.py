@@ -4,7 +4,19 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from evaluation.track1.exp3_compare import freeze_exp3, score_exp3
+from tests.exp3_contract_fixtures import contract_result, freeze_set, score_set
+
+
+def freeze_exp3(*, evaluation_id, evaluation_round, v2_path, exp2_path, exp3_e1_path, exp3_e1_e2_path, exp3_path, output_dir):
+    """기존 시험 호출을 결과 계약 v2 동결(공연별 H2 입력 포함)로 연결합니다."""
+    inputs = {"v2": v2_path, "exp2": exp2_path, "exp3_e1": exp3_e1_path, "exp3_e1_e2": exp3_e1_e2_path, "exp3": exp3_path}
+    return freeze_set(root=Path(v2_path).parent, evaluation_id=evaluation_id, evaluation_round=evaluation_round,
+                      inputs=inputs, output_dir=output_dir)
+
+
+def score_exp3(*, freeze_dir, truth_path, account_map_path, output_dir):
+    """외부 기록에서 가져온 것으로 보는 manifest 해시와 함께 채점합니다."""
+    return score_set(freeze_root=freeze_dir, truth_path=truth_path, account_map_path=account_map_path, output_dir=output_dir)
 
 
 EVALUATION_ID = "11111111-1111-4111-8111-111111111111"
@@ -12,21 +24,8 @@ EVALUATION_ID_2 = "22222222-2222-4222-8222-222222222222"
 
 
 def result(model, score_version, projection_version, candidates, evaluation_id=EVALUATION_ID, **extra):
-    value = {
-        "schemaVersion": "td-exp3-evaluation-result-v1",
-        "evaluationId": evaluation_id,
-        "model": model,
-        "analysisStatus": "COMPLETED",
-        "scoreVersion": score_version,
-        "projectionVersion": projection_version,
-        "inputSha256": hashlib.sha256(b"same-synthetic-input").hexdigest(),
-        "scopeSha256": hashlib.sha256(b"same-synthetic-scope").hexdigest(),
-        "productCommit": "a" * 40,
-        "algorithmStatus": {"gdsLouvain": "COMPLETED"},
-        "candidates": candidates,
-    }
-    value.update(extra)
-    return value
+    """시험 행을 결과 계약 v2 파일 내용으로 감쌉니다. 버전 인자는 보충 사전등록 표로 대체됩니다."""
+    return contract_result(model, candidates, evaluation_id, **extra)
 
 
 def candidate(identifier, score, accounts, **extra):

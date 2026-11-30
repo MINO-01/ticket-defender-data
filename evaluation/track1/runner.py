@@ -16,7 +16,7 @@ from .models import BaselineOutput, EvaluationDataset
 from .results import default_results_dir, write_results
 from .synthetic import DEFAULT_SEED, build_synthetic_suite
 from .exp2_compare import compare_exp2
-from .exp3_compare import freeze_exp3, score_exp3
+from .exp3_compare import freeze_exp3, manifest_file_sha256, score_exp3
 
 
 def _repository_root() -> Path:
@@ -110,19 +110,33 @@ def run_exp2_compare(args: argparse.Namespace) -> dict[str, Path]:
     return {"result": compare_exp2(args.tickets, args.truth, args.output_dir)}
 
 
+def _h2_inputs(values: list[str] | None) -> dict[str, Path]:
+    """`공연코드=결과경로` 형식의 공연별 H2 exp2 입력을 읽습니다. 같은 공연을 두 번 주면 거절합니다."""
+    result: dict[str, Path] = {}
+    for value in values or []:
+        event, separator, path = value.partition("=")
+        if not separator or not event or not path or event in result:
+            raise ValueError("--h2-exp2 must be EVENT_CODE=PATH and each event may appear once")
+        result[event] = Path(path)
+    return result
+
+
 def run_exp3_freeze(args: argparse.Namespace) -> dict[str, Path]:
-    return {"freeze": freeze_exp3(
+    manifest = freeze_exp3(
         evaluation_id=args.evaluation_id, evaluation_round=args.evaluation_round,
         v2_path=args.v2, exp2_path=args.exp2, exp3_e1_path=args.exp3_e1,
         exp3_e1_e2_path=args.exp3_e1_e2, exp3_path=args.exp3,
-        output_dir=args.output_dir,
-    )}
+        output_dir=args.output_dir, h2_exp2_paths=_h2_inputs(args.h2_exp2),
+    )
+    # 이 값은 저장소와 결과 폴더 밖의 실험 기록에 적습니다. manifest 파일 안에는 넣지 않습니다.
+    print(f"freeze manifest sha256 (record externally): {manifest_file_sha256(manifest)}")
+    return {"freeze": manifest}
 
 
 def run_exp3_score(args: argparse.Namespace) -> dict[str, Path]:
     return {"score": score_exp3(
         freeze_dir=args.freeze_dir, truth_path=args.truth, account_map_path=args.account_map,
-        output_dir=args.output_dir,
+        output_dir=args.output_dir, expected_manifest_sha256s=args.expected_freeze_sha256,
     )}
 
 
@@ -164,12 +178,16 @@ def build_parser() -> argparse.ArgumentParser:
     freeze.add_argument("--exp3-e1-e2", type=Path, required=True, help="External exp3 result with E1 and E2 enabled")
     freeze.add_argument("--exp3", type=Path, required=True, help="External exp3 result JSON")
     freeze.add_argument("--output-dir", type=Path, required=True, help="External freeze directory")
+    freeze.add_argument("--h2-exp2", action="append", metavar="EVENT_CODE=PATH",
+                        help="Per-event exp2 result for H2; required once per event when the set covers several events")
     freeze.set_defaults(handler=run_exp3_freeze)
     score = exp3_steps.add_parser("score", help="Verify a completed freeze, then open truth and optional mapping")
     score.add_argument("--freeze-dir", type=Path, required=True, help="Parent directory containing the verified round 1 and round 2 freeze directories")
     score.add_argument("--truth", type=Path, required=True, help="External account-role and normal-group truth JSON")
     score.add_argument("--account-map", type=Path, required=True, help="External PR 7 candidateToTruthAccount mapping JSON")
     score.add_argument("--output-dir", type=Path, required=True, help="External aggregate result directory")
+    score.add_argument("--expected-freeze-sha256", nargs=2, required=True, metavar="SHA256",
+                       help="Both freeze manifest file hashes taken from the external experiment record")
     score.set_defaults(handler=run_exp3_score)
     return parser
 

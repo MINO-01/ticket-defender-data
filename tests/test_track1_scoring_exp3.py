@@ -380,3 +380,21 @@ def test_exp3_with_no_new_signal_preserves_base_link():
     assert result.link == pytest.approx(0.42)
     assert result.quantity == pytest.approx(0.5)
     assert result.behavior == pytest.approx(0.25)
+
+
+def test_e2_ignores_resources_shared_only_between_performances_of_the_same_event():
+    # 사전등록 E2: 서로 다른 event의 후보 사이에서만 공유 자원을 인정한다.
+    scope_a1 = PerformanceScope("tenant-1", "supplier-1", "event-a", "performance-a1")
+    scope_a2 = PerformanceScope("tenant-1", "supplier-1", "event-a", "performance-a2")
+    items = [candidate("a", q=None, scopes=(scope_a1,)), candidate("b", q=None, scopes=(scope_a2,))]
+    rows = [
+        E2ResourceObservation(scope_a1, "account-a", "phone_hash", "shared-phone", True, True, True),
+        E2ResourceObservation(scope_a2, "account-b", "phone_hash", "shared-phone", True, True, True),
+        E2ResourceObservation(scope_a1, "account-a", "device_id_hash", "shared-device", True, True, True),
+        E2ResourceObservation(scope_a2, "account-b", "device_id_hash", "shared-device", True, True, True),
+    ]
+
+    shared = shared_e2_resource_types(items, {"a": {"account-a"}, "b": {"account-b"}}, rows,
+                                      {scope_a1: 1, scope_a2: 1})
+
+    assert shared == {}

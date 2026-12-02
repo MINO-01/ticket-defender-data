@@ -226,7 +226,7 @@ def compare_lfr(seed: int, mu: float, output_path: Path, uri: str | None,
         if uri and password:
             gds_labels, gds_runtime, gds_version = _gds_louvain(graph, seed, uri, password)
             import networkx as nx
-            gds_groups = _community_sets({node: gds_labels[index] for index, node in enumerate(sorted(graph.nodes))})
+            gds_groups = _communities({node: gds_labels[index] for index, node in enumerate(sorted(graph.nodes))})
             result["gds"] = {
                 "status": "COMPLETED", "version": gds_version, "runtimeSeconds": gds_runtime,
                 "adjustedRandIndex": adjusted_rand_index(truth, gds_labels),

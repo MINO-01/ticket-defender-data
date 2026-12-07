@@ -300,7 +300,7 @@ def main(argv=None) -> int:
             print(f"알 수 없는 fixture id: {', '.join(sorted(unknown))}", file=sys.stderr)
             return 2
         entries = [entry for entry in entries if entry["id"] in selected]
-    model_name = os.getenv("VLM_MODEL", "gemini-3.8-flash")
+    model_name = os.getenv("VLM_MODEL", "gemini-3.5-flash-lite")
     # 이 프로세스에서만 합성 평가용 게이트를 엽니다. 운영 기본값과 .env 는 변경하지 않습니다.
     internal_key = secrets.token_urlsafe(48)
     os.environ.update({

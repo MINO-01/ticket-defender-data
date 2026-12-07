@@ -76,7 +76,7 @@ async def get_vlm_service() -> VLMService:
                 if not api_key:
                     raise VLMProblem(503, "VLM_CONFIGURATION_ERROR", "Analysis unavailable", "Model configuration is unavailable")
                 try:
-                    model_name = os.getenv("VLM_MODEL", "gemini-3.8-flash")
+                    model_name = os.getenv("VLM_MODEL", "gemini-3.5-flash-lite")
                     if not model_name or len(model_name) > 128:
                         raise ValueError("invalid model")
                     concurrency = int(os.getenv("VLM_MAX_CONCURRENT", "2"))

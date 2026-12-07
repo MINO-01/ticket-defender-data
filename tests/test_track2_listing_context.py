@@ -213,6 +213,50 @@ class Track2HttpTests(unittest.TestCase):
         with patch.dict(os.environ, {"VLM_EXTERNAL_CALLS_ENABLED": "true", "VLM_PROVIDER": "gemini", "GEMINI_API_KEY": ""}):
             self.assertEqual(self.post().json()["code"], "VLM_CONFIGURATION_ERROR")
 
+    def test_provider_uses_gemini_35_flash_lite_by_default(self):
+        with patch.dict(os.environ, {
+            "VLM_EXTERNAL_CALLS_ENABLED": "true", "VLM_PROVIDER": "gemini",
+            "GEMINI_API_KEY": "SYNTHETIC_TEST_API_KEY",
+        }, clear=True), patch("core.dependencies._vlm_service_instance", None), \
+                patch("core.dependencies.GeminiProvider") as provider_factory:
+            service = asyncio.run(get_vlm_service())
+
+        self.assertIsInstance(service, VLMService)
+        provider_factory.assert_called_once_with(
+            api_key="SYNTHETIC_TEST_API_KEY", model_name="gemini-3.5-flash-lite",
+        )
+
+    def test_provider_preserves_explicit_model_override(self):
+        with patch.dict(os.environ, {
+            "VLM_EXTERNAL_CALLS_ENABLED": "true", "VLM_PROVIDER": "gemini",
+            "GEMINI_API_KEY": "SYNTHETIC_TEST_API_KEY", "VLM_MODEL": "explicit-test-model",
+        }, clear=True), patch("core.dependencies._vlm_service_instance", None), \
+                patch("core.dependencies.GeminiProvider") as provider_factory:
+            service = asyncio.run(get_vlm_service())
+
+        self.assertIsInstance(service, VLMService)
+        provider_factory.assert_called_once_with(
+            api_key="SYNTHETIC_TEST_API_KEY", model_name="explicit-test-model",
+        )
+
+    def test_vlm_feature_and_external_call_gates_default_to_disabled(self):
+        app.dependency_overrides.clear()
+        with patch.dict(os.environ, {"VLM_INTERNAL_SHARED_SECRET": SECRET}, clear=True), \
+                patch("core.dependencies.GeminiProvider") as provider_factory:
+            response = self.post()
+
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.json()["code"], "VLM_DISABLED")
+        provider_factory.assert_not_called()
+
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "SYNTHETIC_TEST_API_KEY"}, clear=True), \
+                patch("core.dependencies.GeminiProvider") as provider_factory:
+            with self.assertRaises(VLMProblem) as raised:
+                asyncio.run(get_vlm_service())
+
+        self.assertEqual(raised.exception.code, "MODEL_PROVIDER_UNCONFIGURED")
+        provider_factory.assert_not_called()
+
     def test_provider_initialization_logs_only_exception_class(self):
         app.dependency_overrides.clear()
         secret_message = "PRIVATE_PROVIDER_RESPONSE_OR_IMAGE"

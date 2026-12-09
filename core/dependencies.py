@@ -10,6 +10,7 @@ load_dotenv()
 from services.graph_service import GraphService
 from services.track1_bulk_jobs import BulkJobRepository, S3PrivateObjectStore, Track1BulkJobService
 from services.multi_event_artifact_jobs import MultiEventArtifactJobRepository, MultiEventArtifactJobService
+from services.exp4_review_service import Exp4ReviewService
 from services.vlm_service import VLMService
 from services.vlm_service import GeminiProvider
 from core.vlm_errors import VLMProblem
@@ -21,6 +22,11 @@ _vlm_service_instance = None
 _track1_bulk_job_instance = None
 _multi_event_artifact_job_instance = None
 _lock = asyncio.Lock()
+
+
+def get_exp4_review_service() -> Exp4ReviewService:
+    """Read existing results without initializing or recovering the job manager."""
+    return Exp4ReviewService(os.getenv("TRACK1_BULK_STATE_DB", "runtime/track1-bulk-jobs.sqlite3"))
 
 async def get_graph_service() -> GraphService:
     """

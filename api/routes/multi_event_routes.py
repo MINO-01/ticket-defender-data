@@ -1,10 +1,12 @@
 """별도 다공연 Track 1 분석 경로입니다."""
 
-from typing import Awaitable, Callable
+from typing import Annotated, Awaitable, Callable
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query
 
 from core.dependencies import get_graph_service_factory, get_multi_event_artifact_job_service
+from core.dependencies import get_exp4_review_service
+from schemas.exp4_review import Exp4Query, Exp4ReviewPage, Exp4MemberPage, Exp4SourcePage
 from schemas.multi_event import (
     MultiEventAnalysisRequest,
     MultiEventAnalysisResponse,
@@ -23,6 +25,31 @@ from services.graph_service import GraphAnalysisUnavailable, GraphService
 
 
 router = APIRouter(prefix="/multi-event", tags=["Track 1 (Multi-event investigation)"])
+
+
+@router.get("/jobs/{job_id}/exp4/review-units", response_model=Exp4ReviewPage)
+def get_exp4_review_units(
+    job_id: UUIDText, query: Annotated[Exp4Query, Query()],
+    service=Depends(get_exp4_review_service),
+):
+    return service.page(job_id, query)
+
+
+@router.get("/jobs/{job_id}/exp4/review-units/{review_id}/members", response_model=Exp4MemberPage)
+def get_exp4_review_members(
+    job_id: UUIDText, review_id: str, query: Annotated[Exp4Query, Query()],
+    service=Depends(get_exp4_review_service),
+):
+    return service.page(job_id, query, review_id)
+
+
+@router.get("/jobs/{job_id}/exp4/review-units/{review_id}/sources", response_model=Exp4SourcePage)
+def get_exp4_review_sources(
+    job_id: UUIDText, review_id: str, query: Annotated[Exp4Query, Query()],
+    service=Depends(get_exp4_review_service),
+):
+    # Original IDs use the unchanged /results/{candidate_id}/... evidence APIs.
+    return service.page(job_id, query, review_id, sources=True)
 
 
 @router.post("/jobs", response_model=MultiEventArtifactJobAccepted, status_code=202)
